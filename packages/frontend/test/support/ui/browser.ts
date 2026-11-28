@@ -19,6 +19,7 @@ export const named = (role: Role, name?: string, more: Omit<Target, "role" | "na
 
 export const site = {
   start: () => ask({ kind: "start" }),
+  stop: () => ask({ kind: "stop" }),
   user: (id: number, login: string) => ask({ kind: "user", id, login }),
   deploy: (roles: Roles) => ask({ kind: "deploy", roles }),
   repository: (setup: RepositorySetup) => ask({ kind: "repository", setup }),
@@ -28,7 +29,8 @@ export const site = {
   scanner: (method: Method, path: string, body: string) => ask({ kind: "scanner", method, path, body }),
   object: (bucket: Bucket, key: string, text: string) => ask({ kind: "object", bucket, key, text }),
   vault: ({ projectId, purpose = "ordinary" }: { readonly projectId: string; readonly purpose?: VaultPurpose }) => ask({ kind: "vault", projectId, purpose }),
-  backendRpc: () => ask({ kind: "backendRpc" }),
+  backendRpc: (enabled = true) => ask({ kind: "backendRpc", enabled }),
+  bindPayout: (githubId: string, vault: string) => ask({ kind: "bindPayout", githubId, vault }),
   finalize: (chainId = 8453) => ask({ kind: "finalize", chainId }),
   branch: (repository: string, name: string, files: Readonly<Record<string, string | null>> = {}) => ask({ kind: "branch", repository, name, files }),
   github: (login: string) => ask({ kind: "github", login }),

@@ -57,7 +57,8 @@ pure val preparedBytes = "prepared-transaction"
 pure val initial: SolanaPrompt = { actor: 0, lifetime: 0, message: 0, lastValid: 0, height: 1, phase: NoPlan, awaiting: "",
   slots: Map(), messages: List(), used: List(), request: 0, notice: Quiet, memory: "" }
 pure val noKeyed: Keyed = { owner: 0, attempt: WA::noAttempt }
-pure def keyedAt(message: int, p: SolanaPrompt): Keyed = if (p.slots.keys().contains(message)) p.slots.get(message) else noKeyed
+pure def keyedAt(message: int, p: SolanaPrompt): Keyed =
+  if (p.messages.includes(message) and p.slots.keys().contains(message)) p.slots.get(message) else noKeyed
 pure def slotFor(message: int, owner: int, p: SolanaPrompt): WA::Attempt =
   if (keyedAt(message, p).owner == owner) keyedAt(message, p).attempt else WA::noAttempt
 pure def visible(p: SolanaPrompt): WA::Attempt = slotFor(p.message, p.actor, p)
@@ -162,6 +163,8 @@ pure def historyReply(p: SolanaPrompt, lifetime: int, request: int, history: His
 
 ### Rules
 
+Discovered by the proof: `keyedAt` reads only messages tracked in `messages` (matching every reachable state, since `writeVisible` always records the key), and `message` is always non-negative (`0` only when no plan is held).
+
 ```quint
 pure def stepSendOnlyBeforeExpiry(before: SolanaPrompt, after: SolanaPrompt): bool =
   (before.phase != Awaiting and after.phase == Awaiting) implies
@@ -177,7 +180,7 @@ pure def alwaysSlotsKeyed(p: SolanaPrompt): bool = p.messages.every(m => m > 0 a
     or (keyedAt(m, p).attempt.bytesId == preparedBytes and p.used.includes(keyedAt(m, p).attempt.identity))))
 pure def alwaysAwaitingSaved(p: SolanaPrompt): bool = p.phase == Awaiting implies
   p.awaiting != "" and visible(p).identity == p.awaiting
-pure def alwaysPlanBehindPhase(p: SolanaPrompt): bool = (p.phase != NoPlan implies p.message > 0)
+pure def alwaysPlanBehindPhase(p: SolanaPrompt): bool = p.message >= 0 and (p.phase != NoPlan implies p.message > 0)
   and ((p.awaiting != "") iff (p.phase == Awaiting))
   and ((p.phase != NoPlan and p.phase != Planned) implies p.actor > 0)
 pure def alwaysLiveAttemptVisible(p: SolanaPrompt): bool = (p.phase == Awaiting or p.phase == Submitted or p.phase == Uncertain
@@ -208,12 +211,56 @@ pure val signatureValues = Set("", "sig1")
 pure val candidateValues = Set("sig2")
 pure val readValues = Set({ ...WA::noAttempt, identity: "s1", bytesId: preparedBytes }, { ...WA::noAttempt, identity: "s2", bytesId: preparedBytes },
   { ...WA::noAttempt, identity: "s1", bytesId: preparedBytes, hash: "sig1" })
-pure val weight_receivePlan = 6
-pure val weight_observeHeight = 4
-pure val weight_send = 6
-pure val weight_walletReply = 8
-pure val weight_verify = 4
-pure val weight_verifyReply = 8
-pure val weight_checkHistory = 8
-pure val weight_historyReply = 12
+pure val weight_receivePlan = 3
+pure val weight_observeHeight = 2
+pure val weight_send = 3
+pure val weight_walletReply = 4
+pure val weight_verify = 2
+pure val weight_verifyReply = 4
+pure val weight_checkHistory = 4
+pure val weight_historyReply = 6
+pure val eval_witness_sometimesFreshPlanAfterExpiry = (
+  ("signIn", 1, 1),
+  ("receivePlan", 1, 1, 3, server),
+  ("send", "s1", true, 1),
+  ("walletReply", "s1", WA::Signed, "sig1", true, adapter),
+  ("observeHeight", 4, heightReader),
+  ("checkHistory", 1, 1),
+  ("historyReply", 1, 1, NoPaymentFound, server),
+  ("receivePlan", 1, 2, 5, server))
+pure val eval_witness_sometimesVerified = (
+  ("signIn", 1, 1),
+  ("receivePlan", 1, 1, 3, server),
+  ("send", "s1", true, 1),
+  ("walletReply", "s1", WA::Signed, "sig1", true, adapter),
+  ("verify", 1),
+  ("verifyReply", 1, 1, FinalizedMatch, server))
+pure val eval_witness_sometimesHistoryFound = (
+  ("signIn", 1, 1),
+  ("receivePlan", 1, 1, 3, server),
+  ("send", "s1", true, 1),
+  ("walletReply", "s1", WA::Signed, "sig1", true, adapter),
+  ("observeHeight", 4, heightReader),
+  ("checkHistory", 1, 1),
+  ("historyReply", 1, 1, PaymentFound, server))
+pure val eval_witness_sometimesCandidate = (
+  ("signIn", 1, 1),
+  ("receivePlan", 1, 1, 3, server),
+  ("send", "s1", true, 1),
+  ("walletReply", "s1", WA::Uncertain, "", true, adapter),
+  ("enterCandidate", { ...WA::noAttempt, identity: "s1", bytesId: preparedBytes }, "sig2", 1))
+pure val eval_witness_sometimesCandidateBesideSignature = (
+  ("signIn", 1, 1),
+  ("receivePlan", 1, 1, 3, server),
+  ("send", "s1", true, 1),
+  ("walletReply", "s1", WA::Signed, "sig1", true, adapter),
+  ("enterCandidate", { ...WA::noAttempt, identity: "s1", bytesId: preparedBytes, hash: "sig1" }, "sig2", 1))
+pure val eval_witness_sometimesHistoryIncomplete = (
+  ("signIn", 1, 1),
+  ("receivePlan", 1, 1, 3, server),
+  ("send", "s1", true, 1),
+  ("walletReply", "s1", WA::Signed, "sig1", true, adapter),
+  ("observeHeight", 4, heightReader),
+  ("checkHistory", 1, 1),
+  ("historyReply", 1, 1, ScanIncomplete, server))
 ```

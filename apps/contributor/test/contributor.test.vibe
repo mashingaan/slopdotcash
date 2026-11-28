@@ -101,7 +101,7 @@ module node {
 }
 import { type Run, base64, python, removeDirectory, repositoryBytes, runNode, siteDirectory, skillAuthorityPython, treeFiles, urlPath } from node
 
-const frozenTemplateSha256 = "3d97b2c55cb56bb40502eb9ac13a75ff3d67b6aa8cc4b0bf0b745ab23caed2e4"
+const frozenTemplateSha256 = "39fe7b969a48746b98117746ca61fb7f9b4214756bd70a1e7527e0d4baf3857a"
 const pinnedCommit = "8660a61214a6427a4e66c540c7dc73d50cc7790b"
 const roles: ReadonlyArray<Role> = ["contributor", "reviewer"]
 const encoder = new TextEncoder()
@@ -288,7 +288,7 @@ it.effect('Only template bytes that match the index digest are rendered (spec/co
   ))
 })
 
-it.effect('The server and installer renderers produce identical bytes (spec/contributor/rendering.md, "The server renderer and the installer\'s Python renderer produce identical bytes for every committed template"; spec/contributor/rendering.md, "Substitution is one pass over the four published placeholders and any other SLOP placeholder refuses"; spec/contributor/skillRendering.md, "A maintainer note that would cross a template rule never takes effect"; spec/contributor/rendering.md, "A template that carries project.json or lacks SKILL.md, or a manifest that fails the field checks, refuses"; spec/contributor/skillAuthority.md, "A contributor also needs a fresh installable observation of the exact project")', () => effect {
+it.effect(`The server and installer renderers produce identical bytes (spec/contributor/rendering.md, "The server renderer and the installer's Python renderer produce identical bytes for every committed template"; spec/contributor/rendering.md, "Substitution is one pass over the four published placeholders and any other SLOP placeholder refuses"; spec/contributor/skillRendering.md, "A maintainer note that would cross a template rule never takes effect"; spec/contributor/rendering.md, "A template that carries project.json or lacks SKILL.md, or a manifest that fails the field checks, refuses"; spec/contributor/skillAuthority.md, "A contributor also needs a fresh installable observation of the exact project")`, () => effect {
   const trees = { contributor: (try templateTree("contributor")).files, reviewer: (try templateTree("reviewer")).files }
   const digest = sha256Hex(encoder.encode("approved manifest text"))
   const skill = (text: string) => [{ path: "SKILL.md", bytes: encoder.encode(text) }]
@@ -392,7 +392,7 @@ const fixtureSkills = [
 ]
 
 const refusedGuides: ReadonlyArray<GuideRequest> = [
-  { artifactOrigin: "https://slop.cash/projects/a", client: "cursor", skillName: "contribute-to-a", skillRepositoryPath: templatePaths.contributor },
+  { artifactOrigin: "https://slop.cash/projects/a", client: "unknown-client", skillName: "contribute-to-a", skillRepositoryPath: templatePaths.contributor },
   { artifactOrigin: "https://slop.cash/projects/a", client: "codex", skillName: "Contribute", skillRepositoryPath: "skills/Contribute" },
   { artifactOrigin: "https://slop.cash/projects/a", client: "codex", skillName: "slop", skillRepositoryPath: "skills/other" },
   { artifactOrigin: "http://slop.cash/projects/a", client: "manual", skillName: "contribute-to-a", skillRepositoryPath: templatePaths.contributor },
@@ -452,7 +452,7 @@ function guideProject(id: string, contribution: boolean) {
 
 schema GuideRenderer { entrypoint: string; revision: string | null; revisionStatus: string; paths: ReadonlyArray<string>; arguments: ReadonlyArray<string> }
 schema GuideRecord { publicUrl: string; sha256: string; renderer: GuideRenderer }
-schema ManifestGuides { codex: GuideRecord; claude: GuideRecord; manual: GuideRecord }
+schema ManifestGuides { codex: GuideRecord; claude: GuideRecord; cursor: GuideRecord; hermes: GuideRecord; manual: GuideRecord }
 schema ArchiveRecord { sha256: string }
 schema SkillManifest { name: string; archive: ArchiveRecord; guides: ManifestGuides }
 
@@ -460,7 +460,7 @@ function servedFile(publication: Publication, path: string) {
   return publication.kind === "published" ? publication.files.get(path) ?? new Uint8Array(0) : new Uint8Array(0)
 }
 
-it.effect('Every install guide equals the frozen renderer\'s bytes for every client and skill (spec/contributor/publication.md, "The bootstrap\'s renderer contract names files that exist byte-identical at the build commit"; spec/contributor/skillAuthority.md, "Only the exact GitHub API authority receives the optional credential")', () => effect {
+it.effect(`Every install guide equals the frozen renderer's bytes for every client and skill (spec/contributor/publication.md, "The bootstrap's renderer contract names files that exist byte-identical at the build commit"; spec/contributor/skillAuthority.md, "Only the exact GitHub API authority receives the optional credential")`, () => effect {
   const requests = [...fixtureSkills.flatMap((skill) => installClients.map((client) => ({ ...skill, client }))), ...refusedGuides]
   const frozen = [] as Array<Run>
   for (const request of requests) frozen.push(try frozenGuide(request))
@@ -482,7 +482,7 @@ it.effect('The installer program text equals the frozen generator for production
   ))
 })
 
-it.effect('A published project carries guides the bootstrap rebuilds from the frozen renderer and an archive matching its checksum (spec/contributor/publication.md, "The bootstrap\'s renderer contract names files that exist byte-identical at the build commit"; spec/contributor/publication.md, "The server renders only template files whose bytes match the index digest")', () => effect {
+it.effect(`A published project carries guides the bootstrap rebuilds from the frozen renderer and an archive matching its checksum (spec/contributor/publication.md, "The bootstrap's renderer contract names files that exist byte-identical at the build commit"; spec/contributor/publication.md, "The server renders only template files whose bytes match the index digest")`, () => effect {
   const { index, fetched } = try frozenTemplates()
   const inputs = { index, fetched, revision: 4, manifestSha256: "b".repeat(64), generatedAt: "2026-11-01T00:00:00.000Z" }
   const publication = buildProjectPublication({ ...inputs, manifest: guideProject("slopdotcash", true) })
@@ -491,7 +491,7 @@ it.effect('A published project carries guides the bootstrap rebuilds from the fr
     const text = decoder.decode(servedFile(publication, `${prefix}skill-manifest.json`))
     const manifest = try orDie(Schema.decodeUnknownEffect(SkillManifest)(try orDie(Effect.try(() => JSON.parse(text)))))
     const archive = servedFile(publication, `downloads/${manifest.name}.skill`)
-    for (const [file, record] of [["codex.md", manifest.guides.codex], ["claude.md", manifest.guides.claude], ["manual.md", manifest.guides.manual]] as const) {
+    for (const [file, record] of [["codex.md", manifest.guides.codex], ["claude.md", manifest.guides.claude], ["cursor.md", manifest.guides.cursor], ["hermes.md", manifest.guides.hermes], ["manual.md", manifest.guides.manual]] as const) {
       const rebuilt = try orDie(Effect.try(() => runNode(repoRoot, [record.renderer.entrypoint, ...record.renderer.arguments], "")))
       const guide = decoder.decode(servedFile(publication, `${prefix}${file}`))
       checks.push({
@@ -500,17 +500,35 @@ it.effect('A published project carries guides the bootstrap rebuilds from the fr
         contract: [record.renderer.revision, record.renderer.revisionStatus, record.renderer.paths, record.publicUrl.endsWith(`/projects/slopdotcash/${prefix}${file}`)],
       })
     }
+    const skillPath = prefix === "" ? "SKILL.md" : "review/SKILL.md"
+    const encodedSkillUrl = encodeURIComponent(`https://slop.cash/projects/slopdotcash/${skillPath}`)
+    const encodedPrompt = encodeURIComponent(`Read https://slop.cash/projects/slopdotcash/${skillPath} and follow it.`)
+    const renderedSkill = decoder.decode(servedFile(publication, `${prefix}skill.md`))
+    const cursorGuide = decoder.decode(servedFile(publication, `${prefix}cursor.md`))
+    const hermesGuide = decoder.decode(servedFile(publication, `${prefix}hermes.md`))
     checks.push({
       checksum: decoder.decode(servedFile(publication, `downloads/${manifest.name}.skill.sha256`)) === `${sha256Hex(archive)}  ${manifest.name}.skill\n`,
       archive: manifest.archive.sha256 === sha256Hex(archive),
       claudeAlias: decoder.decode(servedFile(publication, `${prefix}claude-code.md`)) === decoder.decode(servedFile(publication, `${prefix}claude.md`)),
-      mission: decoder.decode(servedFile(publication, `${prefix}mission.md`)).startsWith(decoder.decode(servedFile(publication, `${prefix}skill.md`))),
+      mission: decoder.decode(servedFile(publication, `${prefix}mission.md`)).startsWith(renderedSkill),
+      cursorPath: cursorGuide.includes("${HOME}/.cursor/skills"),
+      hermesPath: hermesGuide.includes("${HERMES_HOME:-${HOME}/.hermes}/skills"),
+      desktopHandoff:
+        renderedSkill.includes(`claude://code/new?q=${encodedPrompt}`) &&
+        renderedSkill.includes(`codex://new?prompt=${encodedPrompt}`) &&
+        renderedSkill.includes(`cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(encodedPrompt)}`) &&
+        renderedSkill.includes(`antigravity://open?prompt=${encodedPrompt}`) &&
+        renderedSkill.includes(`hermes://skill/install?identifier=${encodedSkillUrl}`) &&
+        renderedSkill.includes(`openclaw://agent?message=${encodedPrompt}`) &&
+        renderedSkill.includes(`ghapp://session/new?prompt=${encodedPrompt}`) &&
+        renderedSkill.includes(`grokbot://app/v1/prompt?text=${encodedPrompt}`) &&
+        !renderedSkill.includes("{{SLOP_"),
     })
   }
   const tampered = new Map(fetched)
   tampered.set(`${templatePaths.reviewer}/SKILL.md`, encoder.encode("tampered\n"))
   const guide = { rebuilt: true, digest: true, contract: [pinnedCommit, "committed", [...guideRendererPaths], true] }
-  const artifact = { checksum: true, archive: true, claudeAlias: true, mission: true }
+  const artifact = { checksum: true, archive: true, claudeAlias: true, mission: true, cursorPath: true, hermesPath: true, desktopHandoff: true }
   try Effect.try(() => assert.deepStrictEqual(
     {
       paths: publication.kind === "published" ? [...publication.files.keys()] : publication.kind,
@@ -523,9 +541,9 @@ it.effect('A published project carries guides the bootstrap rebuilds from the fr
       paths: roles.flatMap((role) => {
         const prefix = role === "reviewer" ? "review-" : ""
         const name = generatedSkillName(role, "slopdotcash")
-        return [...["skill.md", "mission.md", "codex.md", "claude.md", "claude-code.md", "manual.md", "skill-manifest.json"].map((file) => `${prefix}${file}`), `downloads/${name}.skill`, `downloads/${name}.skill.sha256`]
+        return [...["skill.md", "mission.md", "codex.md", "claude.md", "claude-code.md", "cursor.md", "hermes.md", "manual.md", "skill-manifest.json"].map((file) => `${prefix}${file}`), `downloads/${name}.skill`, `downloads/${name}.skill.sha256`]
       }),
-      checks: [guide, guide, guide, artifact, guide, guide, guide, artifact],
+      checks: [guide, guide, guide, guide, guide, artifact, guide, guide, guide, guide, guide, artifact],
       unpublished: { kind: "unpublished" },
       tampered: { kind: "unavailable", problem: { reason: "templateFiles", role: "reviewer", failure: { kind: "digestMismatch", path: `${templatePaths.reviewer}/SKILL.md` } } },
       uncommitted: { kind: "unavailable", problem: { reason: "commitNotFullSha" } },
@@ -894,6 +912,7 @@ const fixedGeneratedAt = "2026-11-16T00:00:00.000Z"
 const gitAuthor = ["-c", "user.name=Slop Site", "-c", "user.email=site@slop.invalid", "-c", "commit.gpgsign=false"]
 
 const copiedSources = [
+  ".gitattributes",
   "skills",
   "scripts/render-install-guide.mjs",
   "src/lib/install-command.ts",
@@ -929,8 +948,9 @@ const carriedOutputs: Readonly<Record<string, string>> = {
   "protocol/points-v1.md": sha256Hex(utf8Bytes(pointsDocument("points-v1.md"))),
   "protocol/private-trace-v1.md": "0a5efbd3d7c08eaf77fb345bbbe100a4d8dd5b41f739795fd2724a9a3a3b4e61",
   "protocol/private-trace-v2.md": "70a886b5dbbdfaf69fafe5d9b3210e8a8eff7bfd4f2e31705fcec0ec2e436dfa",
+  "protocol/private-trace-v3.md": "088aae3e97656bf69c5dec03181eb5ffe04722bc8304a38f841fa6dd016e7261",
   "protocol/scoring-v2.md": sha256Hex(utf8Bytes(pointsDocument("scoring-v2.md"))),
-  "skill-templates/skills/project-contributor-template/SKILL.md": "b2d6bd0d9fe25e8777eaee7de89401e1b6fb738eece46dc0899885cbadc16c21",
+  "skill-templates/skills/project-contributor-template/SKILL.md": "053baf2b8c3d3749f5ff9c1f1ab90c0795e12e05550249ccc2d5c339278acb4c",
   "skill-templates/skills/project-contributor-template/references/security-report.md": "aac70d663bfe0ff16a124d086588ceb164e466084810306ac607a45826dfea81",
   "skill-templates/skills/project-contributor-template/references/session-log.md": "0da3dd3a52e050df6d0399be72456c34a48980ec9ce954da6e02148a55d2bb00",
   "skill-templates/skills/project-contributor-template/scripts/live-report.mjs": "2a7b22d80fcfeb838b3dcf993eaf541fb4b252fbf63f599f7932b8251d70254a",
@@ -940,7 +960,7 @@ const carriedOutputs: Readonly<Record<string, string>> = {
   "skill-templates/skills/project-contributor-template/scripts/skill-authority.mjs": "ae3fb3861657a4df365e6c12b6acb1607403bac4f3eedc0148f7b51840a64040",
   "skill-templates/skills/project-contributor-template/scripts/terms-preflight.mjs": "1e9b2d54ccf2c6eb8f336094d56b7c29a7213804c2e3f524ee811614fe5afd99",
   "skill-templates/skills/project-contributor-template/scripts/wallet-claim.mjs": "970b46dc1b21c8848b0dffa3913b47522d60e89ce220479d01906203eb2dd32f",
-  "skill-templates/skills/project-reviewer-template/SKILL.md": "704905acdf0d69c7a1ae93f8e93a336e3b04d6bb6547896b3005847c9c4b8aa3",
+  "skill-templates/skills/project-reviewer-template/SKILL.md": "df96cbafa133e91427e0a66b28c160b22b633de156d7ad492d7d1dfae054e160",
 }
 
 const SiteBuilt = Layer.effect(SiteProgram, effect {
@@ -958,6 +978,7 @@ const SiteBuilt = Layer.effect(SiteProgram, effect {
   try fs.makeDirectory(path.join(repository, "docs"), { recursive: true })
   try fs.writeFileString(path.join(repository, "docs/slop-product-requirements.md"), requirements)
   try git(repository, ["-c", "init.defaultBranch=main", "init", "-q"])
+  try git(repository, ["config", "--local", "core.autocrlf", "true"])
   try git(repository, ["add", "-A"])
   try git(repository, [...gitAuthor, "commit", "-q", "-m", "Site fixture"])
   return { program: path.join(scratch, "dist/programs/main.js"), repository, out: path.join(scratch, "site") }
@@ -1040,18 +1061,23 @@ effect function statuses() {
 
 const privacyContract = "apps/contributor/docs/private-trace-v1.md"
 const versionTwoHeading = "\n## Private trace privacy contract v2\n"
+const versionThreeHeading = "\n## Private trace privacy contract v3\n"
 const versionOneOnly = ["50% of what the buyer pays"]
 const versionTwoTerms = ["# Private trace privacy contract v2", "Licensing is not available yet", "50% of what the buyer pays", "while the setting is on", "also store the terms version once consent records ship", "Retention is permanent", "[REDACTED:CREDENTIAL]"]
+const versionThreeTerms = ["# Private trace privacy contract v3", "Licensing is available from your account settings", "private-trace-v3", "OSI-approved licence", "[REDACTED:OUTSIDE_REPO]", "Retention is permanent", "[REDACTED:CREDENTIAL]"]
 const neitherVersion = ["## Cloudflare provisioning", "## Storage contract"]
 
 effect function privacyContracts() {
   const v1 = try outputText("protocol/private-trace-v1.md")
   const v2 = try outputText("protocol/private-trace-v2.md")
+  const v3 = try outputText("protocol/private-trace-v3.md")
   return {
     v1Lacks: [...versionOneOnly, ...neitherVersion].filter((term) => v1.includes(term)),
     v1Keeps: ["Retention is permanent", "No website or API"].filter((term) => !v1.includes(term)),
     v2Lacks: versionTwoTerms.filter((term) => !v2.includes(term)),
     v2Excludes: neitherVersion.filter((term) => v2.includes(term)),
+    v3Lacks: versionThreeTerms.filter((term) => !v3.includes(term)),
+    v3Excludes: neitherVersion.filter((term) => v3.includes(term)),
   }
 }
 
@@ -1059,6 +1085,12 @@ effect function withoutVersionTwo() {
   const { repository } = try SiteProgram
   const contract = try (try FileSystem.FileSystem).readFileString((try Path.Path).join(repository, privacyContract))
   try edited(privacyContract, utf8Bytes(contract.slice(0, contract.indexOf(versionTwoHeading) + 1)))
+}
+
+effect function withoutVersionThree() {
+  const { repository } = try SiteProgram
+  const contract = try (try FileSystem.FileSystem).readFileString((try Path.Path).join(repository, privacyContract))
+  try edited(privacyContract, utf8Bytes(contract.slice(0, contract.indexOf(versionThreeHeading) + 1)))
 }
 
 effect function edited(file: string, bytes: Uint8Array) {
@@ -1127,12 +1159,28 @@ effect function restored() {
 }
 
 layer(Layer.mergeAll(Layer.provide(SiteBuilt, NodeServices.layer), NodeServices.layer), { excludeTestServices: true, timeout: "300 seconds" })((it) => {
-  it.effect('The site program publishes the three global skills with their discovery copies, index, llms.txt and manifest, the template trees and protocol documents, labels working-tree edits per skill, a refused role publishes nothing, and with a registry snapshot writes the sitemap and refuses a malformed cycle index (spec/contributor/publication.md, "Each global skill, its discovery copy, its index entry and llms.txt carry the same digest"; spec/contributor/publication.md, "llms.txt and skill-manifest.json state the build commit and its committed or working-tree status"; spec/contributor/publication.md, "The bootstrap\'s renderer contract names files that exist byte-identical at the build commit"; spec/contributor/publication.md, "The template index binds templateSha256 to the template, renderer and accepted-revision digests"; spec/contributor/publication.md, "Only bytes equal to the build commit\'s tracked tree are labelled committed"; spec/contributor/publication.md, "Protocol documents are generated from their one maintained source and historical protocol links stay immutable"; spec/contributor/skillValidation.md, "A matching runtime and a clean inspection are both required"; spec/contributor/maintainerWorkflow.md, "Story: The entry skill routes by the requested task"; spec/contributor/publication.md, "The sitemap lists every fixed indexed page, each listed project and each published cycle, and no private route")', () => effect {
+  it.effect(`The site program publishes the three global skills with their discovery copies, index, llms.txt and manifest, the template trees and protocol documents, labels working-tree edits per skill, a refused role publishes nothing, and with a registry snapshot writes the sitemap and refuses a malformed cycle index (spec/contributor/publication.md, "Each global skill, its discovery copy, its index entry and llms.txt carry the same digest"; spec/contributor/publication.md, "llms.txt and skill-manifest.json state the build commit and its committed or working-tree status"; spec/contributor/publication.md, "The bootstrap's renderer contract names files that exist byte-identical at the build commit"; spec/contributor/publication.md, "The template index binds templateSha256 to the template, renderer and accepted-revision digests"; spec/contributor/publication.md, "Only bytes equal to the build commit's tracked tree are labelled committed"; spec/contributor/publication.md, "Protocol documents are generated from their one maintained source and historical protocol links stay immutable"; spec/contributor/skillValidation.md, "A matching runtime and a clean inspection are both required"; spec/contributor/maintainerWorkflow.md, "Story: The entry skill routes by the requested task"; spec/contributor/publication.md, "The sitemap lists every fixed indexed page, each listed project and each published cycle, and no private route")`, () => effect {
     const expected = try globalOutputs()
     const committedRun = try runSite()
     const committedOutputs = try published()
     const committedStatuses = try statuses()
     const committedContracts = try privacyContracts()
+    const globalDesktopHandoff = (try.all [outputText("SKILL.md"), outputText("contribute/SKILL.md"), outputText("maintain/SKILL.md")]).every((text, index) => {
+      const path = globalSkills[index]?.path ?? ""
+      const skillUrl = `https://slop.cash/${path}`
+      const encodedUrl = encodeURIComponent(skillUrl)
+      const encodedPrompt = encodeURIComponent(`Read ${skillUrl} and follow it.`)
+      return text.includes(`claude://code/new?q=${encodedPrompt}`) &&
+        text.includes(`codex://new?prompt=${encodedPrompt}`) &&
+        text.includes(`cursor://anysphere.cursor-deeplink/prompt?text=${encodeURIComponent(encodedPrompt)}`) &&
+        text.includes(`antigravity://open?prompt=${encodedPrompt}`) &&
+        text.includes(`hermes://skill/install?identifier=${encodedUrl}`) &&
+        text.includes(`openclaw://agent?message=${encodedPrompt}`) &&
+        text.includes(`ghapp://session/new?prompt=${encodedPrompt}`) &&
+        text.includes(`grokbot://app/v1/prompt?text=${encodedPrompt}`) &&
+        text.includes("opencode://") &&
+        text.includes("https://agent.meta.ai/chat")
+    })
 
     try appended("skills/project-reviewer-template/SKILL.md")
     try appended("skills/slop/SKILL.md")
@@ -1157,6 +1205,10 @@ layer(Layer.mergeAll(Layer.provide(SiteBuilt, NodeServices.layer), NodeServices.
     const missingVersionTwoRun = try runSite()
     try restored()
 
+    try withoutVersionThree()
+    const missingVersionThreeRun = try runSite()
+    try restored()
+
     try edited("skills/slop-contributor/notes.md", utf8Bytes("a second file\n"))
     const twoFileRun = try runSite()
     const afterRefusals = try published()
@@ -1170,18 +1222,20 @@ layer(Layer.mergeAll(Layer.provide(SiteBuilt, NodeServices.layer), NodeServices.
 
     const committed = ["committed", "committed", "committed"]
     try Effect.try(() => assert.deepStrictEqual(
-      { committedRun, committedOutputs, committedStatuses, committedContracts, editedRun, editedStatuses, untrackedRun, invalidEntryRun, invalidMaintainerRun, missingVersionTwoRun, twoFileRun, refusalsWroteNothing: JSON.stringify(afterRefusals) === JSON.stringify(editedOutputs), sitemapWritten, repeatedCycleRun, unexpectedFieldRun, withoutRegistry },
+      { committedRun, committedOutputs, committedStatuses, committedContracts, globalDesktopHandoff, editedRun, editedStatuses, untrackedRun, invalidEntryRun, invalidMaintainerRun, missingVersionTwoRun, missingVersionThreeRun, twoFileRun, refusalsWroteNothing: JSON.stringify(afterRefusals) === JSON.stringify(editedOutputs), sitemapWritten, repeatedCycleRun, unexpectedFieldRun, withoutRegistry },
       {
         committedRun: { code: 0, refusal: undefined },
         committedOutputs: expected,
         committedStatuses: { templates: "committed", renderer: "committed", manifest: "committed", skills: committed, llms: committed },
-        committedContracts: { v1Lacks: [], v1Keeps: [], v2Lacks: [], v2Excludes: [] },
+        committedContracts: { v1Lacks: [], v1Keeps: [], v2Lacks: [], v2Excludes: [], v3Lacks: [], v3Excludes: [] },
+        globalDesktopHandoff: true,
         editedRun: { code: 0, refusal: undefined },
         editedStatuses: { templates: "working-tree", renderer: "committed", manifest: "working-tree", skills: ["working-tree", "committed", "committed"], llms: ["working-tree", "committed", "committed"] },
         untrackedRun: { code: 1, refusal: "SiteRefused: [Slop] skill template skills/project-reviewer-template must be a bounded, tracked, exact file tree" },
         invalidEntryRun: { code: 1, refusal: "SiteRefused: [Slop] skill validation refused skills/slop" },
         invalidMaintainerRun: { code: 1, refusal: "SiteRefused: [Slop] skill validation refused skills/slop-maintainer" },
         missingVersionTwoRun: { code: 1, refusal: "SiteRefused: [Slop] required document section is missing: ## Private trace privacy contract v2" },
+        missingVersionThreeRun: { code: 1, refusal: "SiteRefused: [Slop] required document section is missing: ## Private trace privacy contract v3" },
         twoFileRun: { code: 1, refusal: "SiteRefused: [Slop] slop-contributor must remain one reviewable SKILL.md" },
         refusalsWroteNothing: true,
         sitemapWritten: { ran: { code: 0, refusal: undefined }, sitemap: expectedSitemap },
@@ -1551,7 +1605,7 @@ effect function reinstate(githubId: string) {
 }
 
 layer(Layer.merge(Running, webCrypto), { excludeTestServices: true, timeout: "300 seconds" })((it) => {
-  it.effect('Serve each project\'s skills, terms and discovery row only while it is listed and cleared (spec/contributor/publication.md, "Story: Serve a project\'s skills only while it is listed and cleared"; spec/contributor/publication.md, "A restricted project\'s artifacts answer gone and an unlisted or retired project\'s answer not found"; spec/contributor/publication.md, "terms.json is served for every listed project, paused included, and carries only public program terms"; spec/contributor/publication.md, "Skill artifacts need published skill fields and current clearance, and an unverified clearance answers retry"; spec/contributor/publication.md, "Discovery lists one row per repository of each installable project with published generated skills"; spec/contributor/publication.md, "Discovery leaves out a monthly pool configured at zero this month, a project paused at its intake cap or out of rotation, and a failed count read pauses nothing"; spec/backend/intakeCap.md, "A recent count at or above the cap of an active project pauses it"; spec/backend/intakeCap.md, "The lists leave a paused project out, its page says why, and a failed read lists it as before"; spec/frontend/poolListing.md, "A monthly pool is listed only while this month\'s configured amount is positive"; spec/frontend/poolListing.md, "A project left out of the lists still opens by direct link and says why"; spec/contributor/publication.md, "Every artifact response is uncached, cross-origin readable, framed nowhere and has no body on HEAD"; spec/contributor/publication.md, "The server renders only template files whose bytes match the index digest"; spec/frontend/projections.md, "Project visibility, collection and installation have separate predicates"; spec/frontend/projections.md, "Removed public evidence pages and downloads stay unavailable"; spec/backend/listing.md, "A restricted project is closed on every public route and a paused one stays listed")', () => effect {
+  it.effect(`Serve each project's skills, terms and discovery row only while it is listed and cleared (spec/contributor/publication.md, "Story: Serve a project's skills only while it is listed and cleared"; spec/contributor/publication.md, "A restricted project's artifacts answer gone and an unlisted or retired project's answer not found"; spec/contributor/publication.md, "terms.json is served for every listed project, paused included, and carries only public program terms"; spec/contributor/publication.md, "Skill artifacts need published skill fields and current clearance, and an unverified clearance answers retry"; spec/contributor/publication.md, "Discovery lists one row per repository of each installable project with published generated skills"; spec/contributor/publication.md, "Discovery leaves out a monthly pool configured at zero this month, a project paused at its intake cap or out of rotation, and a failed count read pauses nothing"; spec/backend/intakeCap.md, "A recent count at or above the cap of an active project pauses it"; spec/backend/intakeCap.md, "The lists leave a paused project out, its page says why, and a failed read lists it as before"; spec/frontend/poolListing.md, "A monthly pool is listed only while this month's configured amount is positive"; spec/frontend/poolListing.md, "A project left out of the lists still opens by direct link and says why"; spec/contributor/publication.md, "Every artifact response is uncached, cross-origin readable, framed nowhere and has no body on HEAD"; spec/contributor/publication.md, "The server renders only template files whose bytes match the index digest"; spec/frontend/projections.md, "Project visibility, collection and installation have separate predicates"; spec/frontend/projections.md, "Removed public evidence pages and downloads stay unavailable"; spec/backend/listing.md, "A restricted project is closed on every public route and a paused one stays listed")`, () => effect {
     const records = new Map<string, Stored>()
     for (const fixture of fixtures) records.set(fixture.id, try storeRevision(fixture, 1, manifestOf(fixture)))
     try secured(
@@ -1564,7 +1618,7 @@ layer(Layer.merge(Running, webCrypto), { excludeTestServices: true, timeout: "30
     if (alphaRecord === undefined || pausedRecord === undefined) return try Effect.die(new Error("fixtures were not stored"))
     const alphaBytes = try served(alpha, alphaRecord, 1)
     try same(alphaBytes.actual, alphaBytes.wanted)
-    try same(alphaBytes.paths, ["skill.md", "mission.md", "codex.md", "claude.md", "claude-code.md", "manual.md", "skill-manifest.json", "downloads/contribute-to-alpha.skill", "downloads/contribute-to-alpha.skill.sha256", "review-skill.md", "review-mission.md", "review-codex.md", "review-claude.md", "review-claude-code.md", "review-manual.md", "review-skill-manifest.json", "downloads/review-alpha-contributions.skill", "downloads/review-alpha-contributions.skill.sha256"])
+    try same(alphaBytes.paths, ["skill.md", "mission.md", "codex.md", "claude.md", "claude-code.md", "cursor.md", "hermes.md", "manual.md", "skill-manifest.json", "downloads/contribute-to-alpha.skill", "downloads/contribute-to-alpha.skill.sha256", "review-skill.md", "review-mission.md", "review-codex.md", "review-claude.md", "review-claude-code.md", "review-cursor.md", "review-hermes.md", "review-manual.md", "review-skill-manifest.json", "downloads/review-alpha-contributions.skill", "downloads/review-alpha-contributions.skill.sha256"])
     const pausedBytes = try served(pausedTool, pausedRecord, 1)
     try same(pausedBytes.actual, pausedBytes.wanted)
     const aliases = try.all [call("/projects/alpha/SKILL.md"), call("/projects/alpha/review/SKILL.md")]
@@ -1670,7 +1724,7 @@ layer(Layer.merge(Running, webCrypto), { excludeTestServices: true, timeout: "30
     try planIntake(intakeCounts("Counts"))
   }, { timeout: 180_000 })
 
-  it.effect('A restriction or a new registry revision that lands between two requests governs the next one (spec/contributor/publication.md, "A restricted project\'s artifacts answer gone and an unlisted or retired project\'s answer not found"; spec/contributor/publication.md, "Skill artifacts need published skill fields and current clearance, and an unverified clearance answers retry"; spec/contributor/publication.md, "Discovery lists one row per repository of each installable project with published generated skills"; spec/backend/listing.md, "A restricted project is closed on every public route and a paused one stays listed"; spec/contributor/skillAuthority.md, "A contributor also needs a fresh installable observation of the exact project")', () => effect {
+  it.effect(`A restriction or a new registry revision that lands between two requests governs the next one (spec/contributor/publication.md, "A restricted project's artifacts answer gone and an unlisted or retired project's answer not found"; spec/contributor/publication.md, "Skill artifacts need published skill fields and current clearance, and an unverified clearance answers retry"; spec/contributor/publication.md, "Discovery lists one row per repository of each installable project with published generated skills"; spec/backend/listing.md, "A restricted project is closed on every public route and a paused one stays listed"; spec/contributor/skillAuthority.md, "A contributor also needs a fresh installable observation of the exact project")`, () => effect {
     const discovered = effect {
       const answer = try call("/.well-known/slop/projects.json")
       return (answer.body as { readonly projects: ReadonlyArray<{ readonly project_id: string }> }).projects.map((entry) => entry.project_id)
@@ -1730,7 +1784,7 @@ layer(Layer.merge(Running, webCrypto), { excludeTestServices: true, timeout: "30
     })
   })
 
-  it.effect('Install a listed project\'s skill, run it with a private trace and leave the pull request evidence the closure reads, through the composed contributor area (spec/backend/listing.md, "A restricted project is closed on every public route and a paused one stays listed"; spec/contributor/publication.md, "A restricted project\'s artifacts answer gone and an unlisted or retired project\'s answer not found"; spec/contributor/publication.md, "terms.json is served for every listed project, paused included, and carries only public program terms"; spec/contributor/publication.md, "Discovery lists one row per repository of each installable project with published generated skills"; spec/contributor/traceServer.md, "Run creation is keyed by the authenticated actor and idempotency key"; spec/contributor/traceServer.md, "Finalization needs an attached trace and freezes the run"; spec/contributor/traceServer.md, "The author\'s own pull_request_opened event is the only closure run evidence")', () => effect {
+  it.effect(`Install a listed project's skill, run it with a private trace and leave the pull request evidence the closure reads, through the composed contributor area (spec/backend/listing.md, "A restricted project is closed on every public route and a paused one stays listed"; spec/contributor/publication.md, "A restricted project's artifacts answer gone and an unlisted or retired project's answer not found"; spec/contributor/publication.md, "terms.json is served for every listed project, paused included, and carries only public program terms"; spec/contributor/publication.md, "Discovery lists one row per repository of each installable project with published generated skills"; spec/contributor/traceServer.md, "Run creation is keyed by the authenticated actor and idempotency key"; spec/contributor/traceServer.md, "Finalization needs an attached trace and freezes the run"; spec/contributor/traceServer.md, "The author's own pull_request_opened event is the only closure run evidence")`, () => effect {
     const relayRecord = try storeRevision(relay, 1, manifestOf(relay))
     for (const fixture of [relayQuarantined, relayPaused, relayRetired]) try storeRevision(fixture, 1, manifestOf(fixture))
     try secured(
@@ -1782,7 +1836,7 @@ layer(Layer.merge(Running, webCrypto), { excludeTestServices: true, timeout: "30
     })
   })
 
-  it.effect('Record the opened pull request once on its own authenticated run (spec/contributor/openedRun.md, "One invocation validates the PR, reuses its own run and records one exact event"; spec/contributor/traceServer.md, "Progress events are the owner\'s agent-source records, idempotent by key and refused once finalized"; spec/contributor/traceServer.md, "The author\'s own pull_request_opened event is the only closure run evidence"; spec/contributor/traceServer.md, "A banned owner starts nothing new and a different actor changes nothing")', () => effect {
+  it.effect(`Record the opened pull request once on its own authenticated run (spec/contributor/openedRun.md, "One invocation validates the PR, reuses its own run and records one exact event"; spec/contributor/traceServer.md, "Progress events are the owner's agent-source records, idempotent by key and refused once finalized"; spec/contributor/traceServer.md, "The author's own pull_request_opened event is the only closure run evidence"; spec/contributor/traceServer.md, "A banned owner starts nothing new and a different actor changes nothing")`, () => effect {
     const token = try session(author.login)
     const otherToken = try session(other.login)
     const node = "PR_kwDOtraceJourney7"
@@ -1829,7 +1883,7 @@ layer(Layer.merge(Running, webCrypto), { excludeTestServices: true, timeout: "30
     }))
   })
 
-  it.effect('Upload an optional private trace through lost replies, a stale intake, a conflicting stored object, a ban and a revoked secret (spec/contributor/traceServer.md, "Run creation is keyed by the authenticated actor and idempotency key"; spec/contributor/sessionExchange.md, "Assertion consumption survives signing errors and a lost session reply"; spec/contributor/sessionExchange.md, "A lost response preserves server registration without claiming local receipt"; spec/contributor/runEvidence.md, "The same local run resumes its own server record and bounded exact upload"; spec/contributor/runEvidence.md, "A retained digest can be finalized again while changed local bytes fail"; spec/contributor/evidence.md, "The server\'s retained digest is learned once and never replaced"; spec/contributor/traceServer.md, "A capability upload reserves one permanent object before writing and attaches only while still allowed"; spec/contributor/traceServer.md, "Finalization needs an attached trace and freezes the run"; spec/contributor/traceServer.md, "A banned owner starts nothing new and a different actor changes nothing"; spec/security/privacy.md, "Read authorization comes from the current case roles and is audited before delivery")', () => effect {
+  it.effect(`Upload an optional private trace through lost replies, a stale intake, a conflicting stored object, a ban and a revoked secret (spec/contributor/traceServer.md, "Run creation is keyed by the authenticated actor and idempotency key"; spec/contributor/sessionExchange.md, "Assertion consumption survives signing errors and a lost session reply"; spec/contributor/sessionExchange.md, "A lost response preserves server registration without claiming local receipt"; spec/contributor/runEvidence.md, "The same local run resumes its own server record and bounded exact upload"; spec/contributor/runEvidence.md, "A retained digest can be finalized again while changed local bytes fail"; spec/contributor/evidence.md, "The server's retained digest is learned once and never replaced"; spec/contributor/traceServer.md, "A capability upload reserves one permanent object before writing and attaches only while still allowed"; spec/contributor/traceServer.md, "Finalization needs an attached trace and freezes the run"; spec/contributor/traceServer.md, "A banned owner starts nothing new and a different actor changes nothing"; spec/security/privacy.md, "Read authorization comes from the current case roles and is audited before delivery")`, () => effect {
     const { site } = try World
     try observeIntake(1)
     const intake = try call("/api/v1/private-request-intake")

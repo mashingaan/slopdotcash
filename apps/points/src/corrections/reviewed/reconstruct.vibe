@@ -7,19 +7,20 @@ import { instantOf } from "../../kernels/records/instants.ts"
 import type { RepositoryRegistry } from "../../client/snapshot/schema.vibe"
 import { type Opened, type Repositories, type Store, advanceTo, command, finish, openStore, unitNameOf } from "../../journal/ledger.vibe"
 import { appended, commit, flush, rowsOf, sendAll } from "../../journal/rows.vibe"
-import { octoberDuplicateRetirementDecision, octoberOriginalContributorDecision } from "../../journal/snapshot.vibe"
+import { octoberDuplicateRetirementDecision } from "../../journal/snapshot.vibe"
 import { isExtension, planCorrections } from "../apply/apply.vibe"
 import type { Collection } from "../apply/manifest.vibe"
 import { type ProjectOfRepository, sameSet } from "../apply/derive.vibe"
 import type { FreezeEvidence } from "../../../gen/points__periods.ts"
 import { periodOf } from "../../../gen/points__periods.effect.vibe"
-import type { Event } from "../../../gen/points__journal.effect.vibe"
+import { type Event, octoberReviewedAcceptedLinesReason } from "../../../gen/points__journal.effect.vibe"
 import type { MixedProof, PacketRun, RecipientCorrection } from "../../../gen/points__reviewedHistory.ts"
 import { initial as unbound, machineOver as bindingOver } from "../../../gen/points__reviewedHistory.effect.vibe"
 import { type HistoricalPacket, type PacketRecipientCorrection, type PacketRetirement, digestPattern, digestText, githubIdPattern, refusal, require } from "./packet.vibe"
 import { type VerifiedRetirements, checkedRetirement, ownRecordPool } from "./retirement.vibe"
 import { type VerifiedClosedReviews, projectHistoricalValueChanges } from "./replay/value.vibe"
 import { latestOf } from "./replay/latest.vibe"
+import { type VerifiedNativeCarriers, matchesNativeRecipient, nativeCarrierCorrectionKey } from "./nativeRecipient.vibe"
 
 module verified {
   import { githubUserIdFromNodeId as decoded } from "@repo/backend/nodeId"
@@ -41,6 +42,7 @@ export interface ReconstructInput {
   readonly preview: boolean
   readonly closedReviews?: VerifiedClosedReviews
   readonly verifiedRetirements?: VerifiedRetirements
+  readonly verifiedNativeCarriers?: VerifiedNativeCarriers
 }
 
 interface DecisionText {
@@ -220,6 +222,11 @@ effect function checkedRecipients(input: ReconstructInput, correction: PacketRec
     new Set(correction.expectedAfter.map((row) => row.key)).size === correction.expectedAfter.length, "Recipient correction repeats a key")
   const candidate = packet.corrections.candidates.find((item) => item.sourceId === correction.sourceId && item.workUnitId === correction.workUnitId)
   try require(candidate !== undefined, "Recipient correction lacks canonical source scope")
+  if (correction.nativeCarrierSourceId !== undefined) {
+    const native = input.verifiedNativeCarriers?.get(nativeCarrierCorrectionKey(correction))
+    try require(candidate?.kind === "pull-request" && candidate.proof.status === "held" &&
+      matchesNativeRecipient(correction, dossier?.sourceSha256, native), "Recipient correction differs from the verified native carrier evidence")
+  }
   const proof = candidate?.proof
   if (proof?.status === "complete" && proof.claims !== undefined) {
     const claims = proof.claims
@@ -273,7 +280,7 @@ effect function recipientsCorrected(input: ReconstructInput, correction: PacketR
     reviewedShares: ordered.map((award) => ({ actor: actors.get(award.actor.id) ?? 0, points: correction.expectedAfter.find((expected) => expected.key === award.key)?.amount ?? -1 })),
   }
   const digest = digestText(correction)
-  const event: Event = { type: "correctRecipients", project: input.packet.projectId, unit: pool.unit, correction: record, packetRun: runOf(input), reason: octoberOriginalContributorDecision, digest }
+  const event: Event = { type: "correctRecipients", project: input.packet.projectId, unit: pool.unit, correction: record, packetRun: runOf(input), reason: octoberReviewedAcceptedLinesReason, digest }
   const appendedRows = try appendedPool(pool, event, checked.replacements, digest, `owner_october_${correction.evidenceSha256}`, input.packet.reviewedAt, changed)
   try require(appendedRows.written.every((row) => correction.expectedAfter.some((expected) => expected.key === row.award.key && expected.amount === row.award.amount)), changed)
   return appendedRows.journal
@@ -286,9 +293,11 @@ effect function retired(input: ReconstructInput, retirement: PacketRetirement, j
   const rows = poolRows(journal, packet.projectId, retirement.sourceId, retirement.workUnitId)
   const latestBaseline = latestOf(input.baseline.revisions)
   const ownPool = try ownRecordPool(rows)
+  const emptyMerge = retirement.identicalAcceptedChange?.emptyMerge === true
+  const exactBaselinePool = retirement.netOutcome !== undefined || emptyMerge
   try require(candidate !== undefined && rows.length > 0 && rows.every(({ award }) => award.occurredAt === source.occurredAt && award.occurredAt.startsWith("2026-10-") &&
     award.sourceUrl === source.sourceUrl) &&
-    (retirement.netOutcome === undefined || (candidate?.kind === "pull-request" && candidate.sourceIds.length === 1 && candidate.sourceIds[0] === source.sourceId &&
+    (!exactBaselinePool || (candidate?.kind === "pull-request" && candidate.sourceIds.length === 1 && candidate.sourceIds[0] === source.sourceId &&
       rows.every((row) => latestBaseline.get(row.award.key)?.id === row.id))) &&
     ((retirement.identicalAcceptedChange === undefined && retirement.netOutcome === undefined) || ownPool) &&
     matchesPredecessors(rows, retirement.expectedPredecessors), "Duplicate pool changed after owner review")
@@ -326,7 +335,8 @@ effect function retired(input: ReconstructInput, retirement: PacketRetirement, j
   })
   const digest = digestText(retirement)
   const event: Event = { type: "retireDuplicate", project: packet.projectId, unit: pool.unit, retirement: checked.record, packetRun: runOf(input), reason: octoberDuplicateRetirementDecision, digest }
-  const result = try appendedPool(pool, event, templates, digest, `owner_duplicate_${retirement.evidenceSha256}`, packet.reviewedAt, "Duplicate retirement does not meet the reviewed rules")
+  const retiredAwards = emptyMerge ? templates.filter(({ amount }) => amount > 0) : templates
+  const result = try appendedPool(pool, event, retiredAwards, digest, `owner_duplicate_${retirement.evidenceSha256}`, packet.reviewedAt, "Duplicate retirement does not meet the reviewed rules")
   return { journal: result.journal, mixed: checked.mixed }
 }
 
@@ -373,7 +383,19 @@ export effect function reconstructHistoricalPoints(input: ReconstructInput) {
   const bindings = try boundMixed(mixed)
   try require(isExtension(baseline, result), "Historical candidate does not extend the published baseline")
   const before = latestOf(baseline.revisions)
+  const native = input.verifiedNativeCarriers ?? new Map()
+  const linkedSources = new Set<string>()
+  const linkedCorrections = new Set<string>()
+  for (const [key, evidence] of native) {
+    if (evidence.sameTerminalSourceIds === undefined) continue
+    for (const id of evidence.sameTerminalSourceIds) linkedSources.add(id)
+    linkedCorrections.add(key)
+  }
   for (const row of result.revisions.slice(baseline.revisions.length)) {
+    if (linkedSources.has(row.award.sourceId)) {
+      try require(row.award.category === "merged-pull-request" && linkedCorrections.has(nativeCarrierCorrectionKey(row.award)),
+        "Historical result changes an uncorrected linked carrier award")
+    }
     try require(inWindow(packet, row.award) && row.award.category !== "payout-received", "Historical delta exceeds reviewed scope")
     const previous = before.get(row.award.key)
     try require(previous === undefined || previous.award.occurredAt === row.award.occurredAt, "Original occurrence changed")

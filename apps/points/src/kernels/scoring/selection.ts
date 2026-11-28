@@ -179,7 +179,7 @@ export function leakWordEnd(label: string, start: number, stem: string): number 
 /** @throws {never} */
 export function securityWordEndsAt(label: string, start: number, end: number): boolean {
   //@ requires 0 <= start && start <= label.length
-  return end >= 0 && (end === label.length || isSecuritySeparator(label.charCodeAt(end)));
+  return end >= 0 && end <= label.length && (end === label.length || isSecuritySeparator(label.charCodeAt(end)));
 }
 
 /** @throws {never} */
@@ -429,77 +429,6 @@ export function markdownLines(body: string): string[] {
 }
 
 /** @throws {never} */
-export function lineSegments(line: string): string[] {
-  const segments: string[] = [];
-  let start = 0;
-  let i = 0;
-  while (i < line.length) {
-    //@ invariant 0 <= start && start <= i && i <= line.length
-    if (isLineTerminator(line.charCodeAt(i))) {
-      segments.push(line.slice(start, i));
-      start = i + 1;
-    }
-    i = i + 1;
-  }
-  segments.push(line.slice(start));
-  return segments;
-}
-
-/** @throws {never} */
-export function optionalCode(text: string, at: number, code: number): number {
-  //@ requires 0 <= at && at <= text.length
-  //@ ensures at <= \result && \result <= text.length
-  return at < text.length && text.charCodeAt(at) === code ? at + 1 : at;
-}
-
-/** @throws {never} */
-export function humanOnlyAfterNo(text: string, start: number): boolean {
-  //@ requires 0 <= start && start <= text.length
-  const human = phraseAt(text, start, "human-only");
-  if (human < 0) return false;
-  const word = skipSpaces(text, human);
-  if (word === human) return false;
-  for (const kind of ["comment", "contribution", "epic", "issue", "report", "request", "review", "work"]) {
-    const end = phraseAt(text, word, kind);
-    if (end >= 0 && skipSpaces(text, optionalCode(text, end, 96)) === text.length) return true;
-  }
-  return false;
-}
-
-/** @throws {never} */
-export function isHumanOnlySegment(text: string): boolean {
-  let i = skipSpaces(text, 0);
-  if (i < text.length && (text.charCodeAt(i) === 45 || text.charCodeAt(i) === 42)) i = skipSpaces(text, i + 1);
-  const assistance = phraseAt(text, i, "ai assistance");
-  const attribution = phraseAt(text, i, "attribution");
-  const declared = assistance >= 0 ? assistance : attribution;
-  if (declared >= 0) {
-    const colon = skipSpaces(text, declared);
-    if (colon < text.length && text.charCodeAt(colon) === 58) i = skipSpaces(text, colon + 1);
-  }
-  i = optionalCode(text, i, 96);
-  const no = phraseAt(text, i, "no");
-  if (no >= 0) {
-    const separator = skipSpaces(text, no);
-    if (separator < text.length) {
-      const code = text.charCodeAt(separator);
-      if ((code === 45 || code === 8212 || code === 58) && humanOnlyAfterNo(text, skipSpaces(text, separator + 1))) return true;
-    }
-  }
-  return humanOnlyAfterNo(text, i);
-}
-
-/** @throws {never} */
-export function hasHumanOnlyDeclaration(body: string): boolean {
-  for (const line of markdownLines(body)) {
-    for (const segment of lineSegments(line)) {
-      if (isHumanOnlySegment(segment)) return true;
-    }
-  }
-  return false;
-}
-
-/** @throws {never} */
 export function isClaimLine(line: string, review: boolean): boolean {
   let i = phraseAt(line, 0, "claiming");
   if (i < 0) return false;
@@ -516,7 +445,8 @@ export function isClaimLine(line: string, review: boolean): boolean {
 
 /** @throws {never} */
 export function hasClaimLine(body: string, review: boolean): boolean {
-  for (const line of markdownLines(body)) {
+  const lines = markdownLines(body);
+  for (const line of lines) {
     if (isClaimLine(line, review)) return true;
   }
   return false;
@@ -558,7 +488,8 @@ export function hasClaimLabel(labels: string[], review: boolean): boolean {
 export function hasCreditedAssignee(item: GitHubItem): boolean {
   for (const actor of item.assignees) {
     const author = item.author;
-    const isAuthor = item.kind === "PullRequestItem" && author !== null && sameActor(actor, author);
+    let isAuthor = false;
+    if (item.kind === "PullRequestItem" && author !== null) isAuthor = sameActor(actor, author);
     if (actor.kind !== "Bot" && !isAuthor) return true;
   }
   return false;
@@ -570,10 +501,18 @@ export function claimCommentOf(item: GitHubItem, comment: Comment): ClaimComment
   //@ ensures comment.author === null ==> !\result.trustedAssociation
   const author = comment.author;
   const itemAuthor = item.author;
+  let botAuthor = false;
+  let trustedAssociation = false;
+  let byItemAuthor = false;
+  if (author !== null) {
+    botAuthor = author.kind === "Bot";
+    trustedAssociation = isTrustedClaimAssociation(comment.association);
+    if (itemAuthor !== null) byItemAuthor = sameActor(author, itemAuthor);
+  }
   return {
-    botAuthor: author !== null && author.kind === "Bot",
-    trustedAssociation: author !== null && isTrustedClaimAssociation(comment.association),
-    byItemAuthor: author !== null && itemAuthor !== null && sameActor(author, itemAuthor),
+    botAuthor: botAuthor,
+    trustedAssociation: trustedAssociation,
+    byItemAuthor: byItemAuthor,
     claimLine: hasClaimLine(comment.body, item.kind === "PullRequestItem"),
     createdAt: comment.createdAt,
   };

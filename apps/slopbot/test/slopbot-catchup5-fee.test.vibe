@@ -5,6 +5,7 @@ import type { D1Database } from "@repo/platform/bindings"
 import { webCrypto } from "@repo/platform/crypto"
 import { d1 } from "@repo/platform/d1"
 import { github } from "@repo/platform/github"
+import { GitHubApp } from "@repo/platform/github/app"
 import { database, migrate, startWorker } from "@repo/platform/testing"
 import { settableClock } from "@repo/platform/testing/clock"
 import { githubFake } from "@repo/platform/testing/github"
@@ -12,10 +13,13 @@ import { migrationsDir } from "@repo/platform/testing/paths"
 import { asFetch } from "@repo/platform/testing/quotes"
 import { IntakePause, type ProjectView, Registry, RegistryManifests, Restrictions, SubmissionFeeRates, SubmissionFeeSetting } from "@repo/ports/backend"
 import { Enforcement } from "@repo/ports/security"
+import { feeNeededComment, solanaFeeOffered } from "../src/fee/comments.ts"
 import { dispatchFeeChecks } from "../src/fee/dispatch.vibe"
-import { gateSubmissionFee } from "../src/fee/gate.vibe"
+import { type FeeAsk, gateSubmissionFee } from "../src/fee/gate.vibe"
 import { reopenKeptFee } from "../src/fee/items.vibe"
 import { feeReviewJob, refreshSubmissionFee } from "../src/fee/refresh.vibe"
+import { checkStandingDeposits } from "../src/fee/standing.vibe"
+import { standingCoverBatch, standingDepositBatch } from "../src/fee/standingRules.ts"
 import { SubmissionFeeMode, feeUnpaid } from "../src/fee/store.vibe"
 import { webhookSettings } from "../src/ingress/webhook.vibe"
 import { type Job, JobQueue, readyJob } from "../src/jobs/job.vibe"
@@ -90,7 +94,7 @@ function iso(millis: number) {
 }
 
 function settingOn(on: boolean) {
-  return JSON.stringify({ id: projectId, slopbot: on ? { submissionFee: { enabled: true, amountMinor: "2000000" }, readyLabel } : { readyLabel } })
+  return JSON.stringify({ id: projectId, repositories: [{ githubUrl: `https://github.com/${repo}` }], slopbot: on ? { submissionFee: { enabled: true, amountMinor: "2000000" }, readyLabel } : { readyLabel } })
 }
 
 function viewOf(): ProjectView {
@@ -132,8 +136,14 @@ function servicesOf(fees: Fees, token: string) {
   )
   const http = Layer.provide(FetchHttpClient.layer, Layer.succeed(FetchHttpClient.Fetch, asFetch(handlerOf(() => fees))))
   const githubLayer = Layer.provide(github({ authority: fees.fake.authority, token: Redacted.make(token), userAgent: "slopbot-fee-journeys" }), http)
+  const githubAppLayer = Layer.succeed(GitHubApp, {
+    appJwt: () => Effect.die(new Error("the fee journeys mint no app jwt")),
+    installationToken: () => Effect.die(new Error("the fee journeys mint no installation token")),
+    installationFor: () => Effect.die(new Error("the fee journeys look up no installation")),
+    asInstallation: () => githubLayer,
+  })
   const settings = webhookSettings({ SLOPBOT_WEBHOOK_SECRET: "fee-journeys-secret", SLOPBOT_APP_USER_ID: String(fees.fake.app.bot.id) })
-  return Layer.mergeAll(d1(fees.db), webCrypto, fees.clock.layer, ports, githubLayer, settings)
+  return Layer.mergeAll(d1(fees.db), webCrypto, fees.clock.layer, ports, http, githubLayer, githubAppLayer, settings)
 }
 
 const World = Layer.effect(FeeWorld, effect {
@@ -232,9 +242,29 @@ function pullRef(number: number) {
   return { installationId, repositoryId, owner: "ada", repo: "widgets", number }
 }
 
-effect function gated(number: number, millis: number) {
+function depositor(openedAt: number, exemption: FeeAsk["exemption"] = "NotExempt") {
+  return { exemption, author: { id: 301, login: "carol" }, openedAt: iso(openedAt) }
+}
+
+effect function standingDeposit(paidAt: number) {
   const { fees } = try FeeWorld
-  const exit = try Effect.exit(at(millis, gateSubmissionFee({ target: { pull: pullRef(number), projectId, itemNodeId: `PR_${number}`, appUser: fees.fake.app.bot.id }, exemption: "NotExempt", mayAsk: true })))
+  try Effect.promise(() => fees.db.batch([
+    fees.db.prepare(
+      `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id)
+       VALUES ('sd_regular_301', 301, 1, ?, '755000000000000000000', '75.4717', ?, ?, 'robinhood-standing', 301)`,
+    ).bind(`0x${"301".padStart(64, "0")}`, iso(paidAt), iso(paidAt)),
+    fees.db.prepare("INSERT INTO standing_deposit_merged_authors (project_id, github_id, checked_at) VALUES (?, 301, ?)").bind(projectId, iso(paidAt + 12 * hour)),
+  ]))
+}
+
+effect function coveredPulls() {
+  const { fees } = try FeeWorld
+  return (try Effect.promise(() => fees.db.prepare("SELECT pull_number, state, pr_open FROM standing_deposit_covers WHERE deposit_id = 'sd_regular_301' ORDER BY pull_number").all())).results
+}
+
+effect function gated(number: number, millis: number, asked: Partial<FeeAsk> = {}) {
+  const { fees } = try FeeWorld
+  const exit = try Effect.exit(at(millis, gateSubmissionFee({ target: { pull: pullRef(number), projectId, itemNodeId: `PR_${number}`, appUser: fees.fake.app.bot.id }, exemption: "NotExempt", mayAsk: true, ...asked })))
   return exit._tag === "Success" ? exit.value : "failed"
 }
 
@@ -269,39 +299,65 @@ effect function closed(number: number, millis: number, merged: boolean) {
 }
 
 layer(World, { timeout: "240 seconds" })((it) => {
-  it.effect('A new outside pull request is asked once under a lease, a failed label write lets the retry ask, record-only writes only the gate, and turning the setting off releases it (spec/slopbot/submissionFeeGate.md, "Only a live fee with a published contract asks, and only a new outside pull request of a project with the setting on"; spec/slopbot/submissionFeeGate.md, "One job asks under a lease, and a failed write hands the lease back"; spec/slopbot/submissionFeeGate.md, "Record-only mode notes the ask and writes nothing else"; spec/slopbot/submissionFeeGate.md, "An ask that stops applying is taken back and its unpaid item removed")', () => effect {
+  it.effect('A new outside pull request is asked once under a lease, a failed label write lets the retry ask, record-only writes only the gate, turning the setting off releases it, and a standing deposit covers only a pull request the fee applies to (spec/slopbot/submissionFeeGate.md, "Only a live fee with a published contract asks, and only a new outside pull request of a project with the setting on"; spec/slopbot/submissionFeeGate.md, "One job asks under a lease, and a failed write hands the lease back"; spec/slopbot/submissionFeeGate.md, "Record-only mode notes the ask and writes nothing else"; spec/slopbot/submissionFeeGate.md, "An ask that stops applying is taken back and its unpaid item removed"; spec/fees/submissionFeeStandingDeposits.md, "Coverage respects the cap, prior merge, withdrawal wait, and irreversible strikes")', () => effect {
     const { fees } = try FeeWorld
     const first = try opened("First sight", t0 - 1000)
     const waits = try gated(first, t0)
     const again = try gated(first, t0 + 1000)
     const asked = try seen(first)
+    const firstCommentBody = try Effect.try(() => fees.fake.world.pull(repo, first).comments.find((comment) => comment.author.login === fees.fake.app.bot.login)?.body ?? "")
+    const solanaOffComment = try Effect.try(() => feeNeededComment({ owner: "ada", repo: "widgets", number: first, repositoryId, item: `0x${"1".repeat(64)}`, stableMinor: "2000000", ways: [], solana: false }))
+    const solanaChecks = {
+      defaultOffered: solanaFeeOffered(),
+      switchedOff: solanaFeeOffered(undefined, false),
+      missingProgram: solanaFeeOffered({ "solana-mainnet": null }, true),
+      askedMentionsSolana: firstCommentBody.includes("The pay page also takes 2 USDC on Solana."),
+      offOmitsSolana: !solanaOffComment.includes("Solana"),
+    }
     const flaky = try opened("Label write fails", t0 - 1000)
     fees.failLabels = true
     const failed = try gated(flaky, t0)
     fees.failLabels = false
     const retried = try gated(flaky, t0 + 60_000)
+    try standingDeposit(t0 - day)
     const older = try opened("Opened before the setting", Date.parse(since) - day)
-    const olderWaits = try gated(older, t0)
+    const olderWaits = try gated(older, t0, depositor(Date.parse(since) - day))
+    const unread = try opened("Exemption not read", t0 - 1000)
+    const unreadWaits = try gated(unread, t0, depositor(t0 - 1000, "ExemptionUnknown"))
     fees.mode = "FeeDryRun"
     const recorded = try opened("Record only", t0 - 1000)
     const recordWaits = try gated(recorded, t0)
     fees.mode = "FeeLive"
     fees.manifest = settingOn(false)
-    const releasedWaits = try gated(first, t0 + 2000)
+    const releasedWaits = try gated(first, t0 + 2000, depositor(t0 - 1000))
     fees.manifest = settingOn(true)
-    try same({ waits, again, asked, failed, retried, flaky: try seen(flaky), olderWaits, older: try seen(older), recordWaits, recorded: try seen(recorded), releasedWaits, released: try seen(first) }, {
+    const covered = try opened("Covered by the standing deposit", t0 - 1000)
+    const coveredWaits = try gated(covered, t0 + 3000, depositor(t0 - 1000))
+    const covers = try coveredPulls()
+    try closed(covered, t0 + day, true)
+    const cleared = try at(t0 + 2 * day, checkStandingDeposits())
+    try same({ waits, again, asked, solanaChecks, failed, retried, flaky: try seen(flaky), olderWaits, older: try seen(older), unreadWaits, unread: try seen(unread), recordWaits, recorded: try seen(recorded), releasedWaits, released: try seen(first), releasedWhy: (try gateOf(first))?.reason, coveredWaits, covered: try seen(covered), covers, cleared, clearedCovers: try coveredPulls() }, {
       waits: true,
       again: true,
       asked: { gate: "asked", item: { stableMinor: "2000000", paid: false, outcome: null }, labels: ["slopbot:fee-needed"], botComments: 1 },
+      solanaChecks: { defaultOffered: true, switchedOff: false, missingProgram: false, askedMentionsSolana: true, offOmitsSolana: true },
       failed: "failed",
       retried: true,
       flaky: { gate: "asked", item: { stableMinor: "2000000", paid: false, outcome: null }, labels: ["slopbot:fee-needed"], botComments: 1 },
       olderWaits: false,
       older: { gate: null, item: null, labels: [], botComments: 0 },
+      unreadWaits: false,
+      unread: { gate: null, item: null, labels: [], botComments: 0 },
       recordWaits: false,
       recorded: { gate: "recorded", item: null, labels: [], botComments: 0 },
       releasedWaits: false,
       released: { gate: "released", item: null, labels: [], botComments: 1 },
+      releasedWhy: "setting-off",
+      coveredWaits: false,
+      covered: { gate: "released", item: null, labels: ["slopbot:deposit-covered"], botComments: 1 },
+      covers: [{ pull_number: covered, state: "watch", pr_open: 1 }],
+      cleared: { read: 1, decided: 0 },
+      clearedCovers: [{ pull_number: covered, state: "clear", pr_open: 0 }],
     })
   })
 
@@ -450,7 +506,7 @@ layer(World, { timeout: "240 seconds" })((it) => {
     })
   })
 
-  it.effect('A paused project holds only a new outside pull request that Slopbot never completed a review of (spec/backend/intakeCap.md, "Slopbot skips only a new outside pull request of a paused project, and scoring never reads the cap"; spec/slopbot/review.md, "A bound review of a paused project\'s new outside pull request, or one whose submission fee is unpaid, is skipped before the monthly cap")', () => effect {
+  it.effect(`A paused project holds only a new outside pull request that Slopbot never completed a review of (spec/backend/intakeCap.md, "Slopbot skips only a new outside pull request of a paused project, and scoring never reads the cap"; spec/slopbot/review.md, "A bound review of a paused project's new outside pull request, or one whose submission fee is unpaid, is skipped before the monthly cap")`, () => effect {
     const { fees } = try FeeWorld
     const item = { projectId, repositoryId, authorId: 301, number: 4242 }
     const open = try at(t0, intakeFacts(item))
@@ -463,6 +519,296 @@ layer(World, { timeout: "240 seconds" })((it) => {
       open: { paused: false, reviewedBefore: false },
       paused: { paused: true, reviewedBefore: false },
       reviewed: { paused: true, reviewedBefore: true },
+    })
+  })
+
+  it.effect('Active standing deposits beyond one batch never starve a due withdrawal or strike (spec/slopbot/submissionFeeGate.md, "Only a live fee with a published contract asks, and only a new outside pull request of a project with the setting on")', () => effect {
+    const { fees } = try FeeWorld
+    const activeInserts = Array.from({ length: standingDepositBatch }, (_, index) => {
+      const n = index + 1
+      return fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id)
+         VALUES (?, ?, 1, ?, '755000000000000000000', '75.4717', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z', 'robinhood-standing', ?)`,
+      ).bind(`sd_active_${String(n).padStart(4, "0")}`, 1000 + n, `0x${String(n).padStart(64, "0")}`, n)
+    })
+    try Effect.promise(() => fees.db.batch([
+      ...activeInserts,
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id, withdraw_requested_at)
+         VALUES ('sd_due_withdrawn', 9001, 1, ?, '755000000000000000000', '75.4717', '2026-11-05T00:00:00.000Z', '2026-11-05T00:00:00.000Z', 'robinhood-standing', 9001, '2026-11-06T00:00:00.000Z')`,
+      ).bind(`0x${"9001".padStart(64, "0")}`),
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id)
+         VALUES ('sd_due_struck', 9002, 1, ?, '755000000000000000000', '75.4717', '2026-11-05T00:00:00.000Z', '2026-11-05T00:00:00.000Z', 'robinhood-standing', 9002)`,
+      ).bind(`0x${"9002".padStart(64, "0")}`),
+      fees.db.prepare(
+        `INSERT INTO standing_deposit_covers (repository_id, pull_number, deposit_id, github_id, project_id, installation_id, owner, repo, opened_at, window_start, covered_at, state, pr_open, strike_seen_at, next_check_at, updated_at)
+         VALUES (?, 99, 'sd_due_struck', 9002, ?, ?, 'ada', 'widgets', '2026-11-06T00:00:00.000Z', '2026-11-06T00:00:00.000Z', '2026-11-06T00:00:00.000Z', 'strike', 0, '2026-11-08T00:00:00.000Z', NULL, '2026-11-10T00:00:00.000Z')`,
+      ).bind(repositoryId, projectId, installationId),
+    ]))
+    const result = try at(Date.parse("2026-11-27T00:00:00.000Z"), checkStandingDeposits())
+    const rows = (try Effect.promise(() => fees.db.prepare("SELECT id, outcome, outcome_reason, strike_repository_id, strike_pull_number FROM standing_deposits WHERE id IN ('sd_due_withdrawn', 'sd_due_struck') ORDER BY id").all())).results
+    try same({ result, rows }, {
+      result: { read: 0, decided: 2 },
+      rows: [
+        { id: "sd_due_struck", outcome: "kept_due", outcome_reason: "strike", strike_repository_id: repositoryId, strike_pull_number: 99 },
+        { id: "sd_due_withdrawn", outcome: "refund_due", outcome_reason: "withdrawn", strike_repository_id: null, strike_pull_number: null },
+      ],
+    })
+  })
+
+  it.effect('Standing cover rows with unreadable stored times stay schedulable and heal unreadable strike timestamps into a confirmed strike (spec/fees/submissionFeeStandingDeposits.md, "Coverage respects the cap, prior merge, withdrawal wait, and irreversible strikes")', () => effect {
+    const { fees } = try FeeWorld
+    const tCheck = Date.parse("2026-11-27T00:00:00.000Z")
+    const badWindowPr = try opened("Bad window start", Date.parse("2026-11-20T00:00:00.000Z"))
+    const badStrikePr = try opened("Bad strike seen", Date.parse("2026-11-20T00:00:00.000Z"))
+    const closedAt = Date.parse("2026-11-25T00:00:00.000Z")
+    try Effect.try(() => { fees.fake.world.pull(repo, badStrikePr).state = "closed" })
+    fees.reports.set(badStrikePr, { state: "closed", merged: false, closed_at: iso(closedAt) })
+    try keepMarked(badStrikePr, closedAt + hour)
+    try Effect.promise(() => fees.db.batch([
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id)
+         VALUES ('sd_bad_window', 9101, 1, ?, '755000000000000000000', '75.4717', '2026-11-19T00:00:00.000Z', '2026-11-19T00:00:00.000Z', 'robinhood-standing', 9101)`,
+      ).bind(`0x${"9101".padStart(64, "0")}`),
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id)
+         VALUES ('sd_bad_strike', 9102, 1, ?, '755000000000000000000', '75.4717', '2026-11-19T00:00:00.000Z', '2026-11-19T00:00:00.000Z', 'robinhood-standing', 9102)`,
+      ).bind(`0x${"9102".padStart(64, "0")}`),
+      fees.db.prepare(
+        `INSERT INTO standing_deposit_covers (repository_id, pull_number, deposit_id, github_id, project_id, installation_id, owner, repo, opened_at, window_start, covered_at, state, pr_open, strike_seen_at, next_check_at, updated_at)
+         VALUES (?, ?, 'sd_bad_window', 9101, ?, ?, 'ada', 'widgets', '2026-11-20T00:00:00.000Z', 'not-a-date', '2026-11-20T00:00:00.000Z', 'watch', 1, NULL, ?, '2026-11-20T00:00:00.000Z')`,
+      ).bind(repositoryId, badWindowPr, projectId, installationId, iso(tCheck)),
+      fees.db.prepare(
+        `INSERT INTO standing_deposit_covers (repository_id, pull_number, deposit_id, github_id, project_id, installation_id, owner, repo, opened_at, window_start, covered_at, state, pr_open, strike_seen_at, next_check_at, updated_at)
+         VALUES (?, ?, 'sd_bad_strike', 9102, ?, ?, 'ada', 'widgets', '2026-11-20T00:00:00.000Z', '2026-11-20T00:00:00.000Z', '2026-11-20T00:00:00.000Z', 'pending', 0, 'not-a-date', ?, '2026-11-20T00:00:00.000Z')`,
+      ).bind(repositoryId, badStrikePr, projectId, installationId, iso(tCheck)),
+    ]))
+    const UnreadableWarning = Schema.Struct({
+      depositId: Schema.String,
+      repositoryId: Schema.Number,
+      pullNumber: Schema.Number,
+      field: Schema.Literals(["window_start", "strike_seen_at"]),
+    })
+    effect function checkedWithWarnings(millis: number) {
+      const warnings: Array<typeof UnreadableWarning.Type> = []
+      const capture = Logger.layer([Logger.make((options) => {
+        const message: unknown = options.message
+        if (options.logLevel !== "Warn" || !Array.isArray(message) || message[0] !== "slopbot standing cover unreadable time") return
+        const detail = Option.getOrUndefined(Schema.decodeUnknownOption(UnreadableWarning)(message[1]))
+        if (detail !== undefined) warnings.push(detail)
+      })], { mergeWithExisting: true })
+      const value = try Effect.provide(at(millis, checkStandingDeposits()), capture)
+      warnings.sort((left, right) => left.depositId.localeCompare(right.depositId))
+      return { value, warnings }
+    }
+    const firstPass = try checkedWithWarnings(tCheck)
+    const coversAfterFirst = (try Effect.promise(() => fees.db.prepare("SELECT deposit_id, state, strike_seen_at, next_check_at FROM standing_deposit_covers WHERE deposit_id IN ('sd_bad_window', 'sd_bad_strike') ORDER BY deposit_id").all())).results
+    const secondPass = try checkedWithWarnings(tCheck + 48 * hour)
+    const coverAfterSecond = (try Effect.promise(() => fees.db.prepare("SELECT state, strike_seen_at, next_check_at FROM standing_deposit_covers WHERE deposit_id = 'sd_bad_strike'").all())).results[0]
+    const depositAfterSecond = (try Effect.promise(() => fees.db.prepare("SELECT outcome, outcome_reason, strike_repository_id, strike_pull_number FROM standing_deposits WHERE id = 'sd_bad_strike'").all())).results[0]
+    try same({ firstPass, coversAfterFirst, secondPass, coverAfterSecond, depositAfterSecond }, {
+      firstPass: {
+        value: { read: 2, decided: 0 },
+        warnings: [
+          { depositId: "sd_bad_strike", repositoryId, pullNumber: badStrikePr, field: "strike_seen_at" },
+          { depositId: "sd_bad_window", repositoryId, pullNumber: badWindowPr, field: "window_start" },
+        ],
+      },
+      coversAfterFirst: [
+        { deposit_id: "sd_bad_strike", state: "pending", strike_seen_at: iso(tCheck), next_check_at: iso(tCheck + 48 * hour) },
+        { deposit_id: "sd_bad_window", state: "watch", strike_seen_at: null, next_check_at: iso(tCheck + day) },
+      ],
+      secondPass: {
+        value: { read: 2, decided: 1 },
+        warnings: [
+          { depositId: "sd_bad_window", repositoryId, pullNumber: badWindowPr, field: "window_start" },
+        ],
+      },
+      coverAfterSecond: { state: "strike", strike_seen_at: iso(tCheck), next_check_at: null },
+      depositAfterSecond: { outcome: "kept_due", outcome_reason: "strike", strike_repository_id: repositoryId, strike_pull_number: badStrikePr },
+    })
+  })
+
+  it.effect('A keep-fee label added after the 21-day window of a covered pull request starts no strike, a label added inside it still does, and an unreadable addition time decides nothing and is read again a day later (spec/fees/submissionFeeStandingDeposits.md, "Coverage respects the cap, prior merge, withdrawal wait, and irreversible strikes")', () => effect {
+    const { fees } = try FeeWorld
+    const tCheck = Date.parse("2026-11-26T00:00:00.000Z")
+    const closedAt = Date.parse("2026-11-10T00:00:00.000Z")
+    const lateMark = try opened("Closed in its window, marked after it", Date.parse("2026-11-02T00:00:00.000Z"))
+    const timelyMark = try opened("Closed and marked in its window", Date.parse("2026-11-02T00:00:00.000Z"))
+    for (const [number, markedAt] of [[lateMark, Date.parse("2026-11-25T00:00:00.000Z")], [timelyMark, Date.parse("2026-11-20T00:00:00.000Z")]] as const) {
+      try Effect.try(() => { fees.fake.world.pull(repo, number).state = "closed" })
+      fees.reports.set(number, { state: "closed", merged: false, closed_at: iso(closedAt) })
+      try keepMarked(number, markedAt)
+    }
+    const depositInsert = `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id, withdraw_requested_at)
+      VALUES (?, ?, 1, ?, '755000000000000000000', '75.4717', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z', 'robinhood-standing', ?, '2026-11-03T00:00:00.000Z')`
+    const coverInsert = `INSERT INTO standing_deposit_covers (repository_id, pull_number, deposit_id, github_id, project_id, installation_id, owner, repo, opened_at, window_start, covered_at, state, pr_open, strike_seen_at, next_check_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'ada', 'widgets', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', 'watch', 1, NULL, '2026-11-09T00:00:00.000Z', '2026-11-08T00:00:00.000Z')`
+    try Effect.promise(() => fees.db.batch([
+      fees.db.prepare(depositInsert).bind("sd_late_mark", 9401, `0x${"9401".padStart(64, "0")}`, 9401),
+      fees.db.prepare(depositInsert).bind("sd_timely_mark", 9402, `0x${"9402".padStart(64, "0")}`, 9402),
+      fees.db.prepare(coverInsert).bind(repositoryId, lateMark, "sd_late_mark", 9401, projectId, installationId),
+      fees.db.prepare(coverInsert).bind(repositoryId, timelyMark, "sd_timely_mark", 9402, projectId, installationId),
+    ]))
+    const marks = effect () => {
+      const covers = (try Effect.promise(() => fees.db.prepare("SELECT deposit_id, state, strike_seen_at, next_check_at FROM standing_deposit_covers WHERE deposit_id IN ('sd_late_mark', 'sd_timely_mark') ORDER BY deposit_id").all())).results
+      const deposits = (try Effect.promise(() => fees.db.prepare("SELECT id, outcome, outcome_reason FROM standing_deposits WHERE id IN ('sd_late_mark', 'sd_timely_mark') ORDER BY id").all())).results
+      return { covers, deposits }
+    }
+    fees.unreadLink = true
+    try at(tCheck, checkStandingDeposits())
+    fees.unreadLink = false
+    const unread = try marks()
+    try at(tCheck + day, checkStandingDeposits())
+    const read = try marks()
+    try at(tCheck + day + 48 * hour, checkStandingDeposits())
+    const afterGrace = try marks()
+    try same({ unread, read, afterGrace }, {
+      unread: {
+        covers: [
+          { deposit_id: "sd_late_mark", state: "watch", strike_seen_at: null, next_check_at: iso(tCheck + day) },
+          { deposit_id: "sd_timely_mark", state: "watch", strike_seen_at: null, next_check_at: iso(tCheck + day) },
+        ],
+        deposits: [{ id: "sd_late_mark", outcome: null, outcome_reason: null }, { id: "sd_timely_mark", outcome: null, outcome_reason: null }],
+      },
+      read: {
+        covers: [
+          { deposit_id: "sd_late_mark", state: "clear", strike_seen_at: null, next_check_at: null },
+          { deposit_id: "sd_timely_mark", state: "pending", strike_seen_at: iso(tCheck + day), next_check_at: iso(tCheck + day + 48 * hour) },
+        ],
+        deposits: [{ id: "sd_late_mark", outcome: "refund_due", outcome_reason: "withdrawn" }, { id: "sd_timely_mark", outcome: null, outcome_reason: null }],
+      },
+      afterGrace: {
+        covers: [
+          { deposit_id: "sd_late_mark", state: "clear", strike_seen_at: null, next_check_at: null },
+          { deposit_id: "sd_timely_mark", state: "strike", strike_seen_at: iso(tCheck + day), next_check_at: null },
+        ],
+        deposits: [{ id: "sd_late_mark", outcome: "refund_due", outcome_reason: "withdrawn" }, { id: "sd_timely_mark", outcome: "kept_due", outcome_reason: "strike" }],
+      },
+    })
+  })
+
+  it.effect('One batch of covers whose pull requests cannot be read does not hold back the reading of the other covers or the refund that waits on them (spec/fees/submissionFeeStandingDeposits.md, "Coverage respects the cap, prior merge, withdrawal wait, and irreversible strikes")', () => effect {
+    const { fees } = try FeeWorld
+    const tRun = Date.parse("2026-12-10T00:00:00.000Z")
+    const goneInstallation = installationId + 1
+    const readLongAgo = try opened("Past its window, read long ago", Date.parse("2026-11-02T00:00:00.000Z"))
+    const readLately = try opened("Past its window, read lately", Date.parse("2026-11-02T00:00:00.000Z"))
+    const coverInsert = `INSERT INTO standing_deposit_covers (repository_id, pull_number, deposit_id, github_id, project_id, installation_id, owner, repo, opened_at, window_start, covered_at, state, pr_open, strike_seen_at, next_check_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'ada', 'widgets', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', 'watch', 1, NULL, ?, ?)`
+    try Effect.promise(() => fees.db.batch([
+      fees.db.prepare("INSERT INTO slopbot_installations (installation_id, account_id, account_login, account_type, created_at, removed_at, source_updated_at) VALUES (?, 101, 'gone', 'User', ?, ?, 1)").bind(goneInstallation, iso(t0), iso(t0 + day)),
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id)
+         VALUES ('sd_gone_install', 9201, 1, ?, '755000000000000000000', '75.4717', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z', 'robinhood-standing', 9201)`,
+      ).bind(`0x${"9201".padStart(64, "0")}`),
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id, withdraw_requested_at)
+         VALUES ('sd_waits_cover', 9202, 1, ?, '755000000000000000000', '75.4717', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z', 'robinhood-standing', 9202, '2026-11-03T00:00:00.000Z')`,
+      ).bind(`0x${"9202".padStart(64, "0")}`),
+      ...Array.from({ length: standingCoverBatch }, (_, index) => fees.db.prepare(coverInsert).bind(repositoryId + 1, index + 1, "sd_gone_install", 9201, projectId, goneInstallation, "2026-12-03T00:00:00.000Z", "2026-12-01T00:00:00.000Z")),
+      fees.db.prepare(coverInsert).bind(repositoryId, readLongAgo, "sd_waits_cover", 9202, projectId, installationId, "2026-12-04T00:00:00.000Z", "2026-11-30T00:00:00.000Z"),
+      fees.db.prepare(coverInsert).bind(repositoryId, readLately, "sd_waits_cover", 9202, projectId, installationId, "2026-12-04T00:00:00.000Z", "2026-12-02T00:00:00.000Z"),
+    ]))
+    try at(tRun, checkStandingDeposits())
+    try at(tRun + 5 * 60_000, checkStandingDeposits())
+    try at(tRun + 10 * 60_000, checkStandingDeposits())
+    const covers = (try Effect.promise(() => fees.db.prepare("SELECT pull_number, state FROM standing_deposit_covers WHERE deposit_id = 'sd_waits_cover' ORDER BY pull_number").all())).results
+    const deposit = (try Effect.promise(() => fees.db.prepare("SELECT outcome, outcome_reason FROM standing_deposits WHERE id = 'sd_waits_cover'").all())).results[0]
+    const unread = (try Effect.promise(() => fees.db.prepare("SELECT COUNT(*) AS n FROM standing_deposit_covers WHERE deposit_id = 'sd_gone_install' AND state = 'watch' AND next_check_at = '2026-12-03T00:00:00.000Z'").all())).results[0]
+    try same({ covers, deposit, unread }, {
+      covers: [{ pull_number: readLongAgo, state: "clear" }, { pull_number: readLately, state: "clear" }],
+      deposit: { outcome: "refund_due", outcome_reason: "withdrawn" },
+      unread: { n: standingCoverBatch },
+    })
+  })
+  it.effect('Asked pull requests whose installation was removed or that can no longer be read are looked at again a day later, so they do not take every run from a paid fee that waits for its held review (spec/slopbot/submissionFeeGate.md, "Due checks are claimed before they are sent, 20 every five minutes")', () => effect {
+    const { fees } = try FeeWorld
+    const tRun = Date.parse("2027-01-10T00:00:00.000Z")
+    const runs = 5
+    const goneInstallation = installationId + 2
+    const goneRepository = repositoryId + 2
+    const unreadRepository = repositoryId + 3
+    const left = 25
+    const unread = 20
+    const withdrawnPull = left + 1
+    const paidWaiting = try opened("Paid while other projects left", tRun - day)
+    const gateInsert = `INSERT INTO slopbot_fee_gates (repository_id, pull_number, installation_id, owner, repo, state, reason, comment_id, updated_at, next_check_at)
+      VALUES (?, ?, ?, ?, 'left', ?, 'fee-needed', NULL, ?, NULL)`
+    const itemInsert = `INSERT INTO submission_fee_items (repository_id, pull_number, project_id, item, stable_minor, asked_at, paid_at, paid_network, paid_deposit_id)
+      VALUES (?, ?, ?, ?, '2000000', '2026-12-01T00:00:00.000Z', ?, ?, ?)`
+    const itemOf = (repository: number, number: number) => `0x${`${repository}${number}`.padStart(64, "0")}`
+    try Effect.promise(() => fees.db.batch([
+      fees.db.prepare("UPDATE slopbot_fee_gates SET next_check_at = NULL").bind(),
+      fees.db.prepare("UPDATE submission_fee_items SET outcome = 'refunded' WHERE outcome IS NULL").bind(),
+      fees.db.prepare("INSERT INTO slopbot_installations (installation_id, account_id, account_login, account_type, created_at, removed_at, source_updated_at) VALUES (?, 102, 'left', 'User', ?, ?, 1)").bind(goneInstallation, iso(t0), iso(t0 + day)),
+      ...Array.from({ length: left }, (_, index) => fees.db.prepare(gateInsert).bind(goneRepository, index + 1, goneInstallation, "left", "asked", "2026-12-02T00:00:00.000Z")),
+      ...Array.from({ length: left }, (_, index) => fees.db.prepare(itemInsert).bind(goneRepository, index + 1, "left-project", itemOf(goneRepository, index + 1), null, null, null)),
+      ...Array.from({ length: unread }, (_, index) => fees.db.prepare(gateInsert).bind(unreadRepository, index + 1, installationId, "ada", "asked", "2026-12-02T00:00:00.000Z")),
+      ...Array.from({ length: unread }, (_, index) => fees.db.prepare(itemInsert).bind(unreadRepository, index + 1, "left-project", itemOf(unreadRepository, index + 1), null, null, null)),
+      fees.db.prepare(gateInsert).bind(goneRepository, withdrawnPull, goneInstallation, "left", "paid", "2026-12-01T00:00:00.000Z"),
+      fees.db.prepare(itemInsert).bind(goneRepository, withdrawnPull, "left-project", itemOf(goneRepository, withdrawnPull), null, null, null),
+      fees.db.prepare(gateInsert).bind(repositoryId, paidWaiting, installationId, "ada", "asked", "2026-12-03T00:00:00.000Z"),
+      fees.db.prepare(itemInsert).bind(repositoryId, paidWaiting, projectId, itemOf(repositoryId, paidWaiting), iso(tRun - hour), "base-mainnet", paidWaiting),
+    ]))
+    let heldReview = false
+    for (let run = 0; run < runs; run++) {
+      const millis = tRun + run * 5 * 60_000
+      fees.sent.length = 0
+      try at(millis, dispatchFeeChecks())
+      for (const job of [...fees.sent]) {
+        if (job.kind !== "submission_fee") continue
+        const checked = try at(millis + 1000, refreshSubmissionFee(job))
+        if (job.repositoryId === repositoryId && job.number === paidWaiting && checked.review) heldReview = true
+      }
+    }
+    const lastRun = tRun + (runs - 1) * 5 * 60_000
+    const count = effect (sql: string, ...values: ReadonlyArray<string | number>) => {
+      return (try Effect.promise(() => fees.db.prepare(sql).bind(...values).all())).results[0]
+    }
+    const undecided = try count("SELECT COUNT(*) AS n FROM slopbot_fee_gates g JOIN submission_fee_items i ON i.repository_id = g.repository_id AND i.pull_number = g.pull_number WHERE g.repository_id IN (?, ?) AND g.state = 'asked' AND i.paid_at IS NULL AND i.outcome IS NULL", goneRepository, unreadRepository)
+    const aDayAhead = try count("SELECT COUNT(*) AS n FROM slopbot_fee_gates WHERE repository_id IN (?, ?) AND state = 'asked' AND next_check_at > ? AND next_check_at <= ?", goneRepository, unreadRepository, iso(tRun + day), iso(lastRun + day + hour))
+    const withdrawnHeld = try count("SELECT COUNT(*) AS n FROM slopbot_fee_gates WHERE repository_id = ? AND pull_number = ? AND state = 'paid' AND next_check_at <= ?", goneRepository, withdrawnPull, iso(lastRun + 10 * 60_000))
+    const waiting = try seen(paidWaiting)
+    try same({ gate: waiting.gate, heldReview, undecided, aDayAhead, withdrawnHeld }, {
+      gate: "paid",
+      heldReview: true,
+      undecided: { n: left + unread },
+      aDayAhead: { n: left + unread },
+      withdrawnHeld: { n: 1 },
+    })
+  })
+  it.effect('Covers of standing deposits that already have an outcome are not read again, so they take no place in a run from a cover whose deposit still waits (spec/fees/submissionFeeStandingDeposits.md, "Coverage respects the cap, prior merge, withdrawal wait, and irreversible strikes")', () => effect {
+    const { fees } = try FeeWorld
+    const tRun = Date.parse("2027-02-10T00:00:00.000Z")
+    const outcomes = ["refunded", "kept", "refund_due"] as const
+    const decidedPulls: number[] = []
+    for (let index = 0; index < standingCoverBatch; index++) decidedPulls.push(try opened(`Still open after its deposit was decided ${index}`, Date.parse("2026-12-02T00:00:00.000Z")))
+    const waiting = try opened("Past its window, deposit asked back", Date.parse("2026-12-02T00:00:00.000Z"))
+    const coverInsert = `INSERT INTO standing_deposit_covers (repository_id, pull_number, deposit_id, github_id, project_id, installation_id, owner, repo, opened_at, window_start, covered_at, state, pr_open, strike_seen_at, next_check_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'ada', 'widgets', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z', ?, 1, NULL, ?, ?)`
+    try Effect.promise(() => fees.db.batch([
+      ...outcomes.map((outcome, index) => fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id, withdraw_requested_at, outcome, outcome_reason, outcome_at, strike_repository_id, strike_pull_number)
+         VALUES (?, ?, 1, ?, '755000000000000000000', '75.4717', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'robinhood-standing', ?, ?, ?, ?, '2026-12-26T00:00:00.000Z', ?, ?)`,
+      ).bind(`sd_decided_${index}`, 9301 + index, `0x${String(9301 + index).padStart(64, "0")}`, 9301 + index, outcome === "kept" ? null : "2026-12-03T00:00:00.000Z", outcome, outcome === "kept" ? "strike" : "withdrawn", outcome === "kept" ? repositoryId + 4 : null, outcome === "kept" ? 1 : null)),
+      fees.db.prepare(
+        `INSERT INTO standing_deposits (id, github_id, round, item, slop_amount, slop_per_usd, asked_at, paid_at, paid_network, paid_deposit_id, withdraw_requested_at)
+         VALUES ('sd_still_waits', 9304, 1, ?, '755000000000000000000', '75.4717', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'robinhood-standing', 9304, '2026-12-03T00:00:00.000Z')`,
+      ).bind(`0x${"9304".padStart(64, "0")}`),
+      ...decidedPulls.map((number, index) => fees.db.prepare(coverInsert).bind(repositoryId, number, `sd_decided_${index % outcomes.length}`, 9301 + index % outcomes.length, projectId, installationId, outcomes[index % outcomes.length] === "kept" ? "watch" : "clear", "2027-02-09T00:00:00.000Z", "2026-10-01T00:00:00.000Z")),
+      fees.db.prepare(coverInsert).bind(repositoryId, waiting, "sd_still_waits", 9304, projectId, installationId, "watch", "2027-02-09T00:00:00.000Z", "2026-10-02T00:00:00.000Z"),
+    ]))
+    const result = try at(tRun, checkStandingDeposits())
+    const cover = (try Effect.promise(() => fees.db.prepare("SELECT state FROM standing_deposit_covers WHERE deposit_id = 'sd_still_waits'").all())).results[0]
+    const deposit = (try Effect.promise(() => fees.db.prepare("SELECT outcome, outcome_reason FROM standing_deposits WHERE id = 'sd_still_waits'").all())).results[0]
+    const leftAlone = (try Effect.promise(() => fees.db.prepare("SELECT COUNT(*) AS n FROM standing_deposit_covers WHERE deposit_id GLOB 'sd_decided_*' AND next_check_at = '2027-02-09T00:00:00.000Z' AND updated_at = '2026-10-01T00:00:00.000Z'").all())).results[0]
+    try same({ decided: result.decided, cover, deposit, leftAlone }, {
+      decided: 1,
+      cover: { state: "clear" },
+      deposit: { outcome: "refund_due", outcome_reason: "withdrawn" },
+      leftAlone: { n: standingCoverBatch },
     })
   })
 })

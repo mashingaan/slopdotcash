@@ -188,6 +188,8 @@ deployment made it, the waiting request closes registered. Nothing here
 registers a vault by itself: the repeat passes every check of the owner route.
 The shell sweeps at most 3 due requests, ordered by next check and id, at
 most once a minute per isolate, and logs a failure by its error name only.
+Every request carries a unique positive request identifier, and every repeat
+names an existing saved creation.
 
 ```quint
 type SavedState = SavedWaiting | SavedRegistered | SavedRefused | SavedExpired
@@ -262,7 +264,8 @@ pure def alwaysAtMostThreeWaiting(s: Snapshots): bool = waitingCount(s) <= saved
 pure def alwaysSavedRegisteredIsRegistered(s: Snapshots): bool =
   s.savedCreations.every(v => v.state == SavedRegistered implies namesRegistration(s, v))
 pure def alwaysRepeatsNameASavedCreation(s: Snapshots): bool =
-  s.requests.every(r => r.repeatOf > 0 implies (r.source == RegistrationRequest and savedCreation(s, r.repeatOf).id > 0))
+  s.requests.every(r => r.id > 0 and s.requests.select(o => o.id == r.id).length() == 1
+    and (r.repeatOf > 0 implies (r.source == RegistrationRequest and savedCreation(s, r.repeatOf).id > 0)))
 pure def stepRepeatsActAsTheSaver(before: Snapshots, after: Snapshots): bool =
   after.requests.every(r => (r.repeatOf > 0 and requestRow(before, r.id).id == 0)
     implies (r.actor > 0 and r.actor == savedCreation(before, r.repeatOf).actor))
@@ -280,11 +283,11 @@ pure def sometimesExpiredWaitsAgain(s: Snapshots): bool =
   s.savedCreations.some(v => v.state == SavedWaiting and v.attempts == 0 and s.requests.some(r => r.repeatOf == v.id))
 pure val savedIdValues = Set(1, 2, 3)
 pure val actorValues = Set(0, 7, 8)
-pure val weight_saveCreation = 10
-pure val weight_repeatSaved = 10
-pure val weight_closeRegisteredCreation = 10
-pure val weight_endSavedRefused = 10
-pure val weight_expireSaved = 6
+pure val weight_saveCreation = 3
+pure val weight_repeatSaved = 3
+pure val weight_closeRegisteredCreation = 3
+pure val weight_endSavedRefused = 3
+pure val weight_expireSaved = 2
 ```
 
 ## Story: Recover or refresh with exact finalized evidence
@@ -363,6 +366,8 @@ for retained rows and initialize the retired column to zero for a first write.
 Amount comparison uses arbitrary-length base-unit limbs. An unsuccessful
 conditional write can return older or unavailable as appropriate. A write
 that succeeded with a lost reply may still be confirmed by reading the row.
+Every registered deployment and every request staged to append a registration
+carries a valid deployment identity on an approved network.
 
 ```quint
 pure def countersAdvance(newer: Counters, previous: Counters): bool =
@@ -421,6 +426,7 @@ pure def alwaysSameAssetAcrossPurposes(s: Snapshots): bool =
 pure def alwaysRegisteredIdentityApproved(s: Snapshots): bool =
   (registered(s.ordinary.registration) implies validIdentity(s.ordinary.registration.identity))
     and (registered(s.privateBounty.registration) implies validIdentity(s.privateBounty.registration.identity))
+    and s.requests.every(r => r.phase == ReadyAppend implies validIdentity(r.registration.identity))
 pure def sometimesStored(s: Snapshots): bool = s.ordinary.observation.exists or s.privateBounty.observation.exists
 pure def sometimesRegisteredWithoutObservation(s: Snapshots): bool = registered(s.ordinary.registration)
   and not(s.ordinary.observation.exists) and s.requests.some(r => r.result == ObservationUnavailable)
@@ -450,15 +456,73 @@ pure val ordinaryPolicyValues = Set(1, 3)
 pure val privatePolicyValues = Set(2, 4)
 pure val pinnedRootValues = Set("", "genesis")
 pure val seenRootValues = Set("genesis", "wrong")
-pure val weight_beginRegistration = 2
-pure val weight_checkCreation = 12
-pure val weight_commitRegistration = 10
-pure val weight_beginRecovery = 12
-pure val weight_pinGenesis = 12
-pure val weight_checkGenesis = 12
-pure val weight_readTotals = 12
-pure val weight_readPrior = 12
-pure val weight_write = 12
+pure val weight_beginRegistration = 1
+pure val weight_checkCreation = 3
+pure val weight_commitRegistration = 3
+pure val weight_beginRecovery = 3
+pure val weight_pinGenesis = 3
+pure val weight_checkGenesis = 3
+pure val weight_readTotals = 3
+pure val weight_readPrior = 3
+pure val weight_write = 3
+pure val eval_witness_sometimesMonthStartRecorded = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 1, baseCreation),
+  ("commitRegistration", 1, true),
+  ("beginRead", 2, Ordinary),
+  ("readTotals", 2, { ...ordinaryRead, block: List(3), blockTime: 1796083300, observedAt: 3, balances: { ...zeroBalances, free: { present: true, amount: List(7) } } }, true),
+  ("readPrior", 2),
+  ("write", 2, WriteAcknowledged))
+pure val eval_witness_sometimesOpenPledgeStored = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 1, baseCreation),
+  ("commitRegistration", 1, true),
+  ("beginRead", 2, Ordinary),
+  ("readTotals", 2, pledgedRead, true),
+  ("readPrior", 2),
+  ("write", 2, WriteAcknowledged))
+pure val eval_witness_sometimesClosedPledgeKept = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 1, baseCreation),
+  ("commitRegistration", 1, true),
+  ("beginRead", 2, Ordinary),
+  ("readTotals", 2, closedPledgeRead, true),
+  ("readPrior", 2),
+  ("write", 2, WriteAcknowledged))
+pure val eval_witness_sometimesServerFinishes = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 1, { ...baseCreation, status: PendingCreation }),
+  ("saveCreation", 1, 1, 1),
+  ("repeatSaved", 1, 2, 121, true),
+  ("checkCreation", 2, baseCreation),
+  ("commitRegistration", 2, true),
+  ("closeRegisteredCreation", 1))
+pure val eval_witness_sometimesExpiredWaitsAgain = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 1, { ...baseCreation, status: PendingCreation }),
+  ("saveCreation", 1, 1, 1),
+  ("repeatSaved", 1, 2, 121, true),
+  ("expireSaved", 1, 172802),
+  ("beginRegistration", 3, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 3, { ...baseCreation, status: PendingCreation }),
+  ("saveCreation", 3, 2, 172802))
+pure val eval_witness_sometimesTrustedRecovery = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Solana", 1, 7, true),
+  ("checkCreation", 1, { ...baseCreation, identity: solana }),
+  ("commitRegistration", 1, true),
+  ("beginRecovery", 2, true),
+  ("pinGenesis", 2, "genesis"),
+  ("checkGenesis", 2, "genesis"),
+  ("readTotals", 2, solanaRead, true),
+  ("readPrior", 2),
+  ("write", 2, WriteAcknowledged))
+pure val eval_witness_sometimesSavedRefused = (
+  ("beginRegistration", 1, Ordinary, "creation-one", "Base", 1, 7, true),
+  ("checkCreation", 1, { ...baseCreation, status: PendingCreation }),
+  ("saveCreation", 1, 1, 1),
+  ("repeatSaved", 1, 2, 121, true),
+  ("checkCreation", 2, { ...baseCreation, status: UnverifiedCreation }),
+  ("endSavedRefused", 1, 2))
 ```
 
 ## Story: Keep each vault's first read of the month

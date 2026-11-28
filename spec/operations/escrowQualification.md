@@ -7,12 +7,25 @@ vault and immutable identity. The shell must authenticate the owner, inspect
 the plan and transaction payload, and verify current network and finalized
 receipts. The model contains public evidence identities and native-fee limits.
 
-The limited sequence and its approved exceptions come from the pinned PRD.
+The lane model below covers the standard one-time qualification sequence.
 The durable exact-attempt boundary follows the retained acceptance workflow in
 `scripts/escrow-acceptance/evm.ts` and
 `formal/models/contracts/evm_upgrade_qualification.qnt`. That contract-upgrade
 model also exercises the full deployment topology and slot preservation on
 testnet. Those are distinct implementation checks.
+
+The 14 November 2026 operator decision accepts the first finalized October
+payout on Solana and Robinhood Chain as qualification evidence for those
+recorded activations. The production switch binds this observation to the
+exact legacy release and both receipts. The payouts follow ordinary
+accounting and recognition.
+PRD section 11 (`docs/slop-product-requirements.md#limited-network-qualification`) ·
+[Activation PR #2712](https://github.com/SlopDotCash/slopdotcash/pull/2712) ·
+[Production switch](../settlement/attesterActivation.md)
+
+The 16 November 2026 receipts are
+[Feed on Solana](https://explorer.solana.com/tx/5XRgBiXJqmhcf3w1TuRq4vg5jSvFzMsFfc54M4pWxyiAQVv1WSyCid7kdWFpTK1kgYddNLAFn4CLinNZRxRdyWdC)
+and [The Network on Robinhood Chain](https://robinhoodchain.blockscout.com/tx/0x481c164b0e100ef1354195a295c9eaa0cadbab1ce5646c5e916a7186e97a340d).
 
 ## Story: Qualify escrow one network at a time with an explicitly approved scope
 
@@ -273,7 +286,7 @@ pure val evidenceValues = Set(
   { nonMoneyLive: true, exactAssetAndVault: true, currentAuthority: true, exactDeployment: true, applicableTestnet: false })
 pure val reviewValues = Set("plan", "ethereum-activation", "")
 pure val byValues = Set(RepositoryOwner, Agent)
-pure val weight_approve = 20
+pure val weight_approve = 3
 pure val checksValues = Set(
   { currentAuthority: true, exactPlanAuthorized: true, eligible: true, simulationPassed: true, reconciled: true },
   { currentAuthority: true, exactPlanAuthorized: true, eligible: true, simulationPassed: false, reconciled: true })
@@ -305,16 +318,51 @@ pure val tokenValues = Set(admittedMint, { ...admittedMint, kind: M::Classic }, 
 pure val upgradeValues = Set(
   { deterministicPinnedBuild: true, exactOnChainBytes: true, publicTestnet: true, ownerAuthorized: true },
   { deterministicPinnedBuild: true, exactOnChainBytes: false, publicTestnet: false, ownerAuthorized: true })
-pure val weight_admitPlan = 25
-pure val weight_completeLane = 18
+pure val weight_admitPlan = 3
+pure val weight_completeLane = 2
 pure val weight_stopBeforeAttempt = 1
-pure val weight_resume = 35
-pure val weight_retainHistorical = 85
-pure val weight_retainAttempt = 16
-pure val weight_reconcileAttempt = 70
-pure val weight_missReceipt = 12
-pure val weight_activateLane = 60
-pure val weight_activateEthereum = 36
+pure val weight_resume = 4
+pure val weight_retainHistorical = 9
+pure val weight_retainAttempt = 2
+pure val weight_reconcileAttempt = 7
+pure val weight_missReceipt = 2
+pure val weight_activateLane = 6
+pure val weight_activateEthereum = 4
 pure val priorValues = Set(ControlsRelease, ProgramUpgrade, GasTopUp)
 pure val transactionValues = Set("base-deposit", "solana-payout", "other")
+pure val eval_witness_sometimesRetransmitted = (
+  ("approve", "plan", RepositoryOwner),
+  ("admitPlan", { network: Base, vault: "vault", asset: "USDC", review: "plan", monthlyCap: 1000000000, automatic: false },
+    { nonMoneyLive: true, exactAssetAndVault: true, currentAuthority: true, exactDeployment: true, applicableTestnet: true }, RepositoryOwner),
+  ("retainAttempt", { key: "deposit", transaction: "base-deposit", kind: Deposit, gasLimit: 1, gross: 10000000, net: 0, fee: 0, actor: 0 },
+    { currentAuthority: true, exactPlanAuthorized: true, eligible: true, simulationPassed: true, reconciled: true }, RepositoryOwner),
+  ("retransmit", "base-deposit", RepositoryOwner))
+pure val eval_witness_sometimesEthereumActive = (
+  ("approve", "plan", RepositoryOwner),
+  ("approve", "ethereum-activation", RepositoryOwner),
+  ("admitPlan", { network: Base, vault: "vault", asset: "USDC", review: "plan", monthlyCap: 1000000000, automatic: false },
+    { nonMoneyLive: true, exactAssetAndVault: true, currentAuthority: true, exactDeployment: true, applicableTestnet: true }, RepositoryOwner),
+  ("retainHistorical", { key: "deposit", transaction: "base-deposit", kind: Deposit, gasLimit: 1, gross: 10000000, net: 0, fee: 0, actor: 0 },
+    { network: Base, vault: "vault", transaction: "base-deposit", finalized: true, exactOperation: true, succeeded: true, actualGas: 1 }, RepositoryOwner),
+  ("retainHistorical", { key: "payout", transaction: "base-payout", kind: Payout, gasLimit: 1, gross: 1000000, net: 980000, fee: 20000, actor: 18633264 },
+    { network: Base, vault: "vault", transaction: "base-payout", finalized: true, exactOperation: true, succeeded: true, actualGas: 1 }, RepositoryOwner),
+  ("completeLane", true, RepositoryOwner),
+  ("admitPlan", { network: Solana, vault: "vault", asset: "USDC", review: "plan", monthlyCap: 1000000000, automatic: false },
+    { nonMoneyLive: true, exactAssetAndVault: true, currentAuthority: true, exactDeployment: true, applicableTestnet: true }, RepositoryOwner),
+  ("retainHistorical", { key: "deposit", transaction: "solana-deposit", kind: Deposit, gasLimit: 1, gross: 10000000, net: 0, fee: 0, actor: 0 },
+    { network: Solana, vault: "vault", transaction: "solana-deposit", finalized: true, exactOperation: true, succeeded: true, actualGas: 1 }, RepositoryOwner),
+  ("retainHistorical", { key: "payout", transaction: "solana-payout", kind: Payout, gasLimit: 1, gross: 1000000, net: 980000, fee: 20000, actor: 18633264 },
+    { network: Solana, vault: "vault", transaction: "solana-payout", finalized: true, exactOperation: true, succeeded: true, actualGas: 1 }, RepositoryOwner),
+  ("completeLane", true, RepositoryOwner),
+  ("admitPlan", { network: Robinhood, vault: "vault", asset: "USDG", review: "plan", monthlyCap: 1000000000, automatic: false },
+    { nonMoneyLive: true, exactAssetAndVault: true, currentAuthority: true, exactDeployment: true, applicableTestnet: true }, RepositoryOwner),
+  ("retainHistorical", { key: "deposit", transaction: "robinhood-deposit", kind: Deposit, gasLimit: 1, gross: 10000000, net: 0, fee: 0, actor: 0 },
+    { network: Robinhood, vault: "vault", transaction: "robinhood-deposit", finalized: true, exactOperation: true, succeeded: true, actualGas: 1 }, RepositoryOwner),
+  ("retainHistorical", { key: "payout", transaction: "robinhood-payout", kind: Payout, gasLimit: 1, gross: 1000000, net: 980000, fee: 20000, actor: 18633264 },
+    { network: Robinhood, vault: "vault", transaction: "robinhood-payout", finalized: true, exactOperation: true, succeeded: true, actualGas: 1 }, RepositoryOwner),
+  ("completeLane", true, RepositoryOwner),
+  ("activateLane", { network: Base, vault: "vault", review: "plan", currentAuthority: true, exactDeployment: true, exactAsset: true, finalized: true }, RepositoryOwner),
+  ("activateLane", { network: Solana, vault: "vault", review: "plan", currentAuthority: true, exactDeployment: true, exactAsset: true, finalized: true }, RepositoryOwner),
+  ("activateLane", { network: Robinhood, vault: "vault", review: "plan", currentAuthority: true, exactDeployment: true, exactAsset: true, finalized: true }, RepositoryOwner),
+  ("activateEthereum", { network: Ethereum, vault: "", review: "ethereum-activation", currentAuthority: true, exactDeployment: true, exactAsset: true, finalized: true }, RepositoryOwner))
 ```

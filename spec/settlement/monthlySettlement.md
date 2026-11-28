@@ -452,7 +452,8 @@ Each monthly leaf award is this month's source key of one of its
 obligations. The executor's cursor stays within its tree, is keyed to the
 admitted root, moves by at most one leaf, and every leaf it passed on an award
 keeps that award; it passes a leaf without an award only once the admitted
-remainder is zero. A wholly released month never holds a monthly leaf award.
+remainder is zero. A wholly released month never holds a monthly leaf award, and this composition
+never releases individual leaves (`releasedLeaves` stays empty).
 While any of the admitted root is unreserved, its remainder is exactly the
 gross of the month's unreserved obligations, whose sources are all still
 free: the root's leaves are this month's source keys of those obligations,
@@ -478,7 +479,12 @@ they are.
 
 Discovered by the proof: the deposit transition's parameter had the name of
 the transition itself, so the generated proof could not refer to the
-transition; the parameter is now `funds`.
+transition; the parameter is now `funds`. `alwaysChildInvariants` also lists
+all `monthly` closeout rules and all `escrow` release-whole, touched-month,
+released-leaves-admitted, and pledge-coverage rules so the composition
+invariant matches every rule of both child machines as stated above, and
+`alwaysReleasedMonthHasNoLeafAward` records that `releasedLeaves` stays empty
+so `materialize` cannot run after a whole-month release.
 
 ```quint
 pure def obligationMatches(s: MonthlySettlement, actor: int): bool =
@@ -496,15 +502,17 @@ pure def alwaysChildRules(s: MonthlySettlement): bool =
 pure def alwaysChildLifecycle(s: MonthlySettlement): bool =
   E::alwaysUndeployedEmpty(s.escrow) and MO::alwaysNoObligationsBeforeFunding(s.month)
 pure def alwaysChildInvariants(s: MonthlySettlement): bool =
-  MO::alwaysAllocationConserved(s.month) and MO::alwaysCapFromRevision(s.month) and MO::alwaysUnproposedEmpty(s.month)
+  MO::alwaysCloseoutOnlyForTheReviewedMonth(s.month) and MO::alwaysCloseoutUnchanged(s.month)
+    and MO::alwaysAllocationConserved(s.month) and MO::alwaysCapFromRevision(s.month) and MO::alwaysUnproposedEmpty(s.month)
     and MO::alwaysCutsRecorded(s.month) and MO::alwaysPublicCutsCurrent(s.month) and MO::alwaysAutomaticHonoursCutNotice(s.month)
     and MO::alwaysFreezeAfterCutNotice(s.month) and MO::alwaysEveryPayableShareAccounted(s.month) and MO::alwaysBannedHadShares(s.month)
     and MO::alwaysNoObligationsBeforeFunding(s.month) and MO::alwaysCompletedPaid(s.month) and MO::alwaysFrozenRecord(s.month)
     and MO::alwaysObligationsMatchShares(s.month) and MO::alwaysExclusionsFromRevision(s.month)
+    and E::alwaysEvmReleaseWhole(s.escrow) and E::alwaysTouchedMonthsShrink(s.escrow) and E::alwaysReleaseWhole(s.escrow)
     and E::alwaysGrossConserved(s.escrow) and E::alwaysReservedSplit(s.escrow) and E::alwaysPaidSplit(s.escrow)
     and E::alwaysFeesConserved(s.escrow) and E::alwaysValidCounters(s.escrow) and E::alwaysWithdrawalFees(s.escrow)
     and E::alwaysMonths(s.escrow) and E::alwaysBountyVaultHasNoMonths(s.escrow) and E::alwaysUndeployedEmpty(s.escrow)
-    and E::alwaysAwards(s.escrow)
+    and E::alwaysReleasedLeavesAdmitted(s.escrow) and E::alwaysPledgesCovered(s.escrow) and E::alwaysAwards(s.escrow)
 pure def alwaysAdmittedOnlyWhenFunded(s: MonthlySettlement): bool =
   s.escrow.months.length() > 0 implies (s.month.phase == MO::Funded or s.month.phase == MO::Completed)
     and s.escrow.months.every(m => m.period == s.month.period)
@@ -532,7 +540,8 @@ pure def alwaysCursorSourceBacked(s: MonthlySettlement): bool =
   s.cursor.passed.every(actor => chainHolds(s, actor))
     and (s.cursor.position > s.cursor.passed.length() implies not(M::positiveAmount(admittedMonth(s).remaining)))
 pure def alwaysReleasedMonthHasNoLeafAward(s: MonthlySettlement): bool =
-  M::positiveAmount(admittedMonth(s).released) implies not(E::hasAwardOf(s.escrow, E::MonthlyLeaf))
+  s.escrow.releasedLeaves.length() == 0
+    and (M::positiveAmount(admittedMonth(s).released) implies not(E::hasAwardOf(s.escrow, E::MonthlyLeaf)))
 pure def stepCursorMonotoneByOne(before: MonthlySettlement, after: MonthlySettlement): bool =
   after.cursor.position == before.cursor.position or after.cursor.position == before.cursor.position + 1
 pure def stepRootAdmitsOnlyFreeSources(before: MonthlySettlement, via: str, after: MonthlySettlement): bool =
@@ -723,33 +732,192 @@ pure val approvalValues: Set[RR::ReserveRelease] = Set(approvalSample, { ...appr
   { ...approvalSample, root: "q", reserved: List(8), originalReserve: List(8) })
 pure val receiptValues: Set[RR::ReleaseReceipt] = Set({ attempt: 1, root: "r", height: 2, releasedAmount: List(10), settledAmount: List(0), finalized: true, succeeded: true },
   { attempt: 1, root: "r", height: 2, releasedAmount: List(10), settledAmount: List(0), finalized: false, succeeded: true })
-pure val weight_materialize = 5
+pure val weight_materialize = 2
 pure val weight_deposit = 1
-pure val weight_propose = 5
-pure val weight_autoFreeze = 5
-pure val weight_createObligations = 5
+pure val weight_propose = 2
+pure val weight_autoFreeze = 2
+pure val weight_createObligations = 2
 pure val weight_commitObligation = 1
-pure val weight_admitRoot = 8
+pure val weight_admitRoot = 3
 pure val weight_observeClock = 1
 pure val weight_withdraw = 1
-pure val weight_releaseReserve = 6
+pure val weight_releaseReserve = 2
 pure val weight_upgradeToRelease = 1
-pure val weight_advanceCursor = 4
-pure val weight_advanceZeroRemaining = 4
-pure val weight_deploy = 3
-pure val weight_openMonth = 5
+pure val weight_advanceCursor = 2
+pure val weight_advanceZeroRemaining = 2
+pure val weight_deploy = 2
+pure val weight_openMonth = 2
 pure val weight_observeEligibility = 1
 pure val weight_observeHead = 1
-pure val weight_observeRevision = 5
+pure val weight_observeRevision = 2
 pure val weight_commitManualAward = 1
-pure val weight_observeConflict = 2
-pure val weight_observeExistingAward = 2
-pure val weight_payAward = 2
-pure val weight_observePaid = 2
+pure val weight_observeConflict = 1
+pure val weight_observeExistingAward = 1
+pure val weight_payAward = 1
+pure val weight_observePaid = 1
 pure val weight_adjust = 1
 pure val weight_finalize = 1
 pure val weight_observeSettings = 1
 pure val weight_setMonthly = 1
-pure val weight_noteUnderfunded = 2
+pure val weight_noteUnderfunded = 1
 pure val weight_pledgeMonths = 1
+pure val eval_witness_sometimesCursorPassedLeaf = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("admitRoot", rootSample, blockEvent(2), "owner"),
+  ("materialize", leafBase, blockEvent(3), "owner"),
+  ("advanceCursor", leafBase, true, "owner"))
+pure val eval_witness_sometimesReleasedMonthPassed = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("admitRoot", rootSample, blockEvent(2), "owner"),
+  ("upgradeToRelease", blockEvent(3), "owner"),
+  ("releaseReserve", { period: 202611, expectedRemaining: List(10), releasedGross: List(10), signer: "attester" }, blockEvent(4), "owner"),
+  ("advanceZeroRemaining", leafBase, true, "owner"))
+pure val eval_witness_sometimesPoolBlocksManual = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("admitRoot", rootSample, blockEvent(2), "owner"))
+pure val eval_witness_sometimesMonthReserved = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("admitRoot", rootSample, blockEvent(2), "owner"),
+  ("materialize", leafBase, blockEvent(3), "owner"),
+  ("materialize", { ...leafBase, index: 1, source: monthKey(2), actor: 2, gross: List(6) }, blockEvent(4), "owner"),
+  ("materialize", { ...leafBase, index: 2, source: monthKey(3), actor: 3, gross: List(2) }, blockEvent(5), "owner"))
+pure val eval_witness_sometimesObligationPaid = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("admitRoot", rootSample, blockEvent(2), "owner"),
+  ("materialize", leafBase, blockEvent(3), "owner"),
+  ("payAward", 1, "w1", 1, blockEvent(4), "owner"),
+  ("observePaid", 1, "owner"))
+pure val eval_witness_sometimesManualObligation = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("commitObligation", 1, blockEvent(2), "owner"))
+pure val eval_witness_sometimesLeafObligation = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("admitRoot", rootSample, blockEvent(2), "owner"),
+  ("materialize", leafBase, blockEvent(3), "owner"))
+pure val eval_witness_sometimesUnderfundedThenDeposit = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("observeHead", 1796342400, "owner"),
+  ("noteUnderfunded", List(0), List(), "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"))
+pure val eval_witness_sometimesFundedWithPledgeHeldBack = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("pledgeMonths", 202612, 1, List(2), blockEvent(2), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"))
+pure val eval_witness_sometimesConflicted = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("observeEligibility", MO::eligible, "owner"),
+  ("observeRevision", MO::revisionSample, "owner"),
+  ("observeClock", 1796083300, "owner"),
+  ("propose", MO::snapshotSample, List(), MO::revisionSample, "owner"),
+  ("observeClock", 1796342400, "owner"),
+  ("autoFreeze", "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("observeHead", 1796342440, "owner"),
+  ("observeClock", 1796343100, "owner"),
+  ("createObligations", List(0), List(), "owner"),
+  ("commitManualAward", monthKey(1), 2, List(2), blockEvent(2), "owner"),
+  ("observeConflict", 1, "owner"))
+pure val eval_witness_sometimesManualAwardOutsideMonth = (
+  ("deploy", E::baseAsset, E::cleanMint, E::OrdinaryPurpose, 0, List(10), true, "owner"),
+  ("openMonth", 202611, "owner"),
+  ("deposit", { vault: "vault", network: E::Base, token: "usdc", amount: List(12) }, blockEvent(1), "owner"),
+  ("commitManualAward", monthKey(4), 1, List(2), blockEvent(2), "owner"))
 ```

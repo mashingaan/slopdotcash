@@ -1,16 +1,17 @@
 // spec/backend/projectComposition.md, "The setup status names one next state from the same checks"; spec/security/enforcement.md, "Each repository clears on its own admission, exemption or retained clean scan"; spec/backend/projectComposition.md, "A cleared, ready project is activated by the setup refresh"; spec/backend/projects.md, "The setup check activates a paused project that passes every check"
 import { isoNow } from "@repo/platform/clock"
-import { type ScanQueued, ScanRequests } from "@repo/ports/security"
+import { Conflict } from "@repo/platform/stored"
+import { type ScanClearanceView, type ScanQueued, ScanRequests } from "@repo/ports/security"
 import type { Registry, SetupState } from "../../../gen/backend__projectComposition.effect.vibe"
 import type { InstallationRead, SetupCheck } from "../../../gen/backend__projects.effect.vibe"
-import { canActivate, setupState } from "../../../gen/backend__projectComposition.effect.vibe"
+import { Rejected, canActivate, canReadSetup, setupState } from "../../../gen/backend__projectComposition.effect.vibe"
 import { basis, clearanceState, latestOf } from "../../../gen/security__enforcement.effect.vibe"
-import { type AccessActor, type AccessCheck, type Checked, checkAuthority, currentPath, installationOf, modelRead, readAccess, scopeNote, slopbotInstallUrl } from "../../authority/live.vibe"
+import { type AccessActor, type AccessCheck, type Checked, checkAuthority, currentPath, decided, installationOf, modelRead, readAccess, scopeNote, slopbotInstallUrl } from "../../authority/live.vibe"
 import type { SetupStatus } from "../../client/projectSetup.vibe"
 import { idOf } from "../store/codec.vibe"
 import { accountStanding } from "../store/facts.vibe"
-import { loadProject, send } from "../store/store.vibe"
-import { type StoredProject, storedProject } from "./records.vibe"
+import { type Committed, type Loaded, RevisionMismatch, loadProject, send } from "../store/store.vibe"
+import { type StoredProject, parsedObject } from "./records.vibe"
 import { type Json, objectOf } from "./revisionChanges.ts"
 
 export interface ListedRead {
@@ -77,6 +78,8 @@ interface Scan extends Check {
   readonly exempt?: true
   readonly exemptionKind?: "existing-project" | "owner-approved-admission"
   readonly guidance?: string
+  readonly clearance?: ScanClearanceView
+  readonly incomplete?: { readonly assessment: number; readonly repository: number }
 }
 
 export type ScanRequest = { readonly kind: "queue"; readonly reason: string } | { readonly kind: "check" } | { readonly kind: "rescan" } | { readonly kind: "none" }
@@ -107,14 +110,20 @@ function repositoryScan(security: Security, repository: number): Scan {
   if (cleared === "OwnerApprovedExemption") return { state: "cleared", exempt: true, exemptionKind: "owner-approved-admission", message: "Owner-approved exemption" }
   if (latest.state === "APending") return { state: "queued", message: scanQueuedMessage }
   if (latest.state === "AClean") return { state: "unverified", message: "The clean assessment has no current complete authorized canonical assembly and retained evidence. Its assembly may be incomplete or absent, or evidence may be unavailable, corrupt or expired." }
-  if (latest.state === "AIncomplete") return { state: "quarantined", message: "The last scan could not finish, so it did not clear the project." }
+  if (latest.state === "AIncomplete") return { state: "quarantined", message: "The last scan did not clear the project.", incomplete: { assessment: latest.id, repository } }
   if (latest.state === "AMalicious") return { state: "quarantined", message: "Findings block clearance.", guidance: "Review the scan result first." }
   return { state: "unscanned", message: "This revision has not been scanned yet." }
 }
 
 function repositoryPaths(manifest: Json): ReadonlyMap<number, string> {
   const primary = primaryOf(manifest)
-  return new Map([[idOf(primary.githubId), primary.id], ...entries(manifest).slice(1).map((entry) => [idOf(typeof entry.githubId === "string" ? entry.githubId : ""), String(entry.id ?? "")] as const)])
+  return new Map([
+    [idOf(primary.githubId), primary.path],
+    ...entries(manifest).slice(1).map((entry) => [
+      idOf(typeof entry.githubId === "string" ? entry.githubId : ""),
+      currentPath(typeof entry.githubUrl === "string" ? entry.githubUrl : undefined) ?? String(entry.id ?? ""),
+    ] as const),
+  ])
 }
 
 function recordedScan(state: Registry, manifest: Json): Scan {
@@ -133,12 +142,32 @@ function scanDue(request: ScanRequest, setup: SetupState, authority: Checked["au
   return scan.state === "unscanned" || (request.kind === "rescan" && scan.state === "quarantined")
 }
 
-function scanCheck(state: Registry, manifest: Json, queued: Queued | undefined): Scan {
+function canReadScan(repo: number, primary: number, reads: Reads, actor: AccessActor): boolean {
+  if (reads.checked.authority.state !== "verified") return false
+  if (repo === primary) return true
+  const listed = reads.listed.find((read) => idOf(read.githubId) === repo)
+  return listed !== undefined && listed.access.state === "read" && listed.access.access.installation === "installed"
+    && listed.access.access.repository?.id === repo && decided(listed.access, actor, listed.path, false).state === "verified"
+}
+
+effect function scanCheck(projectId: string, state: Registry, manifest: Json, queued: Queued | undefined, reads: Reads, actor: AccessActor) {
   const scan = recordedScan(state, manifest)
-  if ((queued === "queued" || queued === "already_queued") && scan.state !== "cleared" && scan.state !== "banned") return { state: "queued", message: scanQueuedMessage }
+  if ((queued === "queued" || queued === "already_queued") && scan.state !== "cleared" && scan.state !== "banned") return { state: "queued", message: scanQueuedMessage } satisfies Scan
   if (queued === "unavailable") return scanUnavailable
   if (queued === "failed") return scanNotQueued
-  return scan
+  const incomplete = scan.incomplete
+  const primary = idOf(primaryOf(manifest).githubId)
+  if (incomplete === undefined || state.security.restriction !== "Clear" || !canReadScan(incomplete.repository, primary, reads, actor)) return scan
+  const detail = (try ScanRequests).incomplete({ projectId, ...incomplete }) catch () => undefined
+  if (detail === undefined) return scan
+  const repository = incomplete.repository
+  const message = repository === primary ? detail.message : `${repositoryPaths(manifest).get(repository) ?? String(repository)}: ${detail.message}`
+  return {
+    ...scan,
+    message,
+    ...(detail.guidance === undefined ? {} : { guidance: detail.guidance }),
+    ...(detail.clearance === null ? {} : { clearance: detail.clearance }),
+  } satisfies Scan
 }
 
 effect function queuedScan(refresh: Refresh, state: Registry, manifest: Json, setup: SetupState, authority: Checked["authority"]) {
@@ -206,11 +235,10 @@ function nextActionOf(setup: SetupState, state: Registry, installation: Check & 
   return action("retry_scan", scan.message)
 }
 
-export function setupStatusOf(row: StoredProject, manifest: Json, state: Registry, reads: Reads, check: SetupCheck, queued: Queued | undefined, activatedRevision: number | null, checkedAt: string): SetupStatus {
+function setupStatusOf(row: StoredProject, manifest: Json, state: Registry, reads: Reads, check: SetupCheck, scan: Scan, activatedRevision: number | null, checkedAt: string): SetupStatus {
   const setup = setupState(state, check)
   const installation = installationCheck(manifest, reads)
-  const scan = scanCheck(state, manifest, queued)
-  const { guidance: _guidance, ...shown } = scan
+  const { guidance: _guidance, incomplete: _incomplete, ...shown } = scan
   return {
     projectId: row.id,
     name: typeof manifest.name === "string" ? manifest.name : "",
@@ -230,35 +258,79 @@ export interface Refresh {
   readonly projectId: string
   readonly actor: AccessActor
   readonly checked?: Checked
+  readonly basedOn?: number
+  readonly refuseStale?: boolean
   readonly allowActivation: boolean
   readonly scanRequest: ScanRequest
 }
 
+export function staleSetup(error: unknown): boolean {
+  return (error instanceof RevisionMismatch && error.field === "revision") || error instanceof Conflict ||
+    (error instanceof Rejected && error.event.type === "activate" && canReadSetup(error.state))
+}
+
+effect function retrySetup(loaded: Loaded, actor: number) {
+  const row = loaded.rows.project
+  if (row === undefined) return undefined
+  const manifest = try parsedObject(row.manifest)
+  if (manifest === undefined) return undefined
+  const retry = { state: "retry" as const, message: "The project changed while setup checks were running. Run the check again." }
+  const reads = { checked: { authority: retry, access: retry }, listed: [] } satisfies Reads
+  const check = setupCheckOf(manifest, reads, actor)
+  return setupStatusOf(row, manifest, loaded.state, reads, check, recordedScan(loaded.state, manifest), null, try isoNow())
+}
+
 export effect function refreshSetup(refresh: Refresh) {
-  const before = try storedProject(refresh.projectId)
-  if (before === undefined) return undefined
-  const checked = refresh.checked ?? (try primaryAuthority(before.manifest, refresh.actor))
-  const reads = { checked, listed: try listedReads(before.manifest, refresh.actor) } satisfies Reads
+  const { projectId } = refresh
+  const observed = try loadProject(projectId)
+  const row = observed.rows.project
+  if (row === undefined) return undefined
+  const manifest = try parsedObject(row.manifest)
+  if (manifest === undefined) return undefined
   const by = idOf(refresh.actor.githubId)
-  const check = setupCheckOf(before.manifest, reads, by)
-  const state = (try loadProject(refresh.projectId)).state
-  const account = try accountStanding({ actor: by, steward: state.project.steward })
-  const queued = try queuedScan(refresh, state, before.manifest, setupState(state, check), checked.authority)
-  if (!refresh.allowActivation || !canActivate(state, by, check, account)) return setupStatusOf(before.row, before.manifest, state, reads, check, queued, null, try isoNow())
-  const access = checked.access
-  const installation = access.state === "read" && access.access.installation === "installed" ? access.access.installationId : 0
-  const committed = try send({
-    projectId: refresh.projectId,
-    event: { type: "activate", check, account },
-    by,
-    setupRead: state.setupRead,
-    revision: {
-      manifestText: JSON.stringify({ ...before.manifest, status: "active" }),
-      reason: `Activated automatically after setup checks for @${refresh.actor.login}: ${checked.authority.message} Slopbot installation ${installation}. ${admissionNote(state, before.manifest)}.`,
-      actor: { githubId: refresh.actor.githubId, login: refresh.actor.login },
-    },
-  })
-  const after = try storedProject(refresh.projectId)
-  if (after === undefined) return undefined
-  return setupStatusOf(after.row, after.manifest, committed.after, reads, check, queued, after.row.revision, try isoNow())
+  if (refresh.basedOn !== undefined && row.revision !== refresh.basedOn) {
+    if (refresh.refuseStale) throw new RevisionMismatch({ projectId, field: "revision" })
+    return try retrySetup(observed, by)
+  }
+  const checked = refresh.checked ?? (try primaryAuthority(manifest, refresh.actor))
+  const reads = { checked, listed: try listedReads(manifest, refresh.actor) } satisfies Reads
+  const check = setupCheckOf(manifest, reads, by)
+  const account = try accountStanding({ actor: by, steward: observed.state.project.steward })
+  const latest = try loadProject(projectId)
+  const { state } = latest
+  if (latest.rows.project?.revision !== row.revision || canReadSetup({ ...state, setupRead: observed.state.setupRead })) {
+    if (refresh.refuseStale) throw new RevisionMismatch({ projectId, field: "revision" })
+    return try retrySetup(latest, by)
+  }
+  const queued = try queuedScan(refresh, state, manifest, setupState(state, check), checked.authority)
+  let committed: Committed | undefined
+  if (refresh.allowActivation && canActivate(state, by, check, account)) {
+    const access = checked.access
+    const installation = access.state === "read" && access.access.installation === "installed" ? access.access.installationId : 0
+    committed = send({
+      projectId,
+      event: { type: "activate", check, account },
+      by,
+      basedOn: row.revision,
+      setupRead: observed.state.setupRead,
+      revision: {
+        manifestText: JSON.stringify({ ...manifest, status: "active" }),
+        reason: `Activated automatically after setup checks for @${refresh.actor.login}: ${checked.authority.message} Slopbot installation ${installation}. ${admissionNote(state, manifest)}.`,
+        actor: { githubId: refresh.actor.githubId, login: refresh.actor.login },
+      },
+    }) catch effect (error) => {
+      if (!refresh.refuseStale && staleSetup(error)) return undefined
+      throw error
+    }
+    if (committed === undefined) return try retrySetup(try loadProject(projectId), by)
+  }
+  if (committed?.stamped === undefined) {
+    const scan = try scanCheck(projectId, state, manifest, queued, reads, refresh.actor)
+    return setupStatusOf(row, manifest, state, reads, check, scan, null, try isoNow())
+  }
+  const activated = try parsedObject(committed.stamped.text)
+  if (activated === undefined) return undefined
+  const revision = committed.after.project.revision
+  const scan = try scanCheck(projectId, committed.after, activated, queued, reads, refresh.actor)
+  return setupStatusOf({ ...row, revision, status: committed.stamped.manifest.status }, activated, committed.after, reads, check, scan, revision, try isoNow())
 }

@@ -3,9 +3,11 @@ import type { RepositoryRegistry } from "@repo/points/client";
 
 export type Role =
   | "alert"
+  | "alertdialog"
   | "article"
   | "button"
   | "checkbox"
+  | "combobox"
   | "dialog"
   | "form"
   | "group"
@@ -14,6 +16,7 @@ export type Role =
   | "link"
   | "main"
   | "menuitem"
+  | "navigation"
   | "region"
   | "status"
   | "switch"
@@ -164,6 +167,7 @@ export interface Box {
 
 export type Op =
   | { readonly kind: "start" }
+  | { readonly kind: "stop" }
   | { readonly kind: "user"; readonly id: number; readonly login: string }
   | { readonly kind: "deploy"; readonly roles: Roles }
   | { readonly kind: "repository"; readonly setup: RepositorySetup }
@@ -173,7 +177,8 @@ export type Op =
   | { readonly kind: "scanner"; readonly method: Method; readonly path: string; readonly body: string }
   | { readonly kind: "object"; readonly bucket: Bucket; readonly key: string; readonly text: string }
   | { readonly kind: "vault"; readonly projectId: string; readonly purpose: VaultPurpose }
-  | { readonly kind: "backendRpc" }
+  | { readonly kind: "backendRpc"; readonly enabled: boolean }
+  | { readonly kind: "bindPayout"; readonly githubId: string; readonly vault: string }
   | { readonly kind: "finalize"; readonly chainId: number }
   | { readonly kind: "branch"; readonly repository: string; readonly name: string; readonly files: Readonly<Record<string, string | null>> }
   | { readonly kind: "github"; readonly login: string }
@@ -228,6 +233,7 @@ export type Op =
 
 export interface Results {
   readonly start: null;
+  readonly stop: null;
   readonly user: null;
   readonly deploy: null;
   readonly repository: null;
@@ -238,6 +244,7 @@ export interface Results {
   readonly object: null;
   readonly vault: Deployed;
   readonly backendRpc: null;
+  readonly bindPayout: null;
   readonly finalize: number;
   readonly branch: string;
   readonly github: null;

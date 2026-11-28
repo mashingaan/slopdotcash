@@ -99,7 +99,7 @@ effect function gasRows(world: World) {
 }
 
 layer(Started, { excludeTestServices: true, timeout: "180 seconds" })((it) => {
-  it.effect('A lost broadcast answer keeps the journaled bytes, the nonce floor spans tokens, and a same-nonce group settles once (spec/fees/conversion.md, "An unknown send is rebroadcast unchanged; only proven expiry retires it"; spec/fees/conversion.md, "Native gas is reserved before signing and committed atomically with the signed row"; spec/fees/conversion.md, "Only a finalized receipt of one of the row\'s own attempts settles it"; spec/fees/conversion.md, "Rows and reservations are append-only and settled records never change")', () => effect {
+  it.effect(`A lost broadcast answer keeps the journaled bytes, the nonce floor spans tokens, and a same-nonce group settles once (spec/fees/conversion.md, "An unknown send is rebroadcast unchanged; only proven expiry retires it"; spec/fees/conversion.md, "Native gas is reserved before signing and committed atomically with the signed row"; spec/fees/conversion.md, "Only a finalized receipt of one of the row's own attempts settles it"; spec/fees/conversion.md, "Rows and reservations are append-only and settled records never change")`, () => effect {
     const world = try opened(1)
     try live(world)
     try step(world, { type: "acquireLease", runId: 1, trigger: "Recovery" })
@@ -202,9 +202,10 @@ layer(Started, { excludeTestServices: true, timeout: "180 seconds" })((it) => {
     const besideBase = try refusal(rotating, { type: "renewRotationLease", rotationId: 1 })
     const held = try solanaLock(rotating)
     const released = try refusal(rotating, { type: "releaseRotationLease", rotationId: 1 })
-    const runAfter = try tried(rotating, { type: "acquireLease", runId: 1, trigger: "Recovery" })
+    const runAfter = try tried(rotating, { type: "acquireLease", runId: 1, trigger: "Receipts" })
     try step(rotating, { type: "releaseLease", runId: 1 })
     const again = try refusal(rotating, { type: "acquireRotationLease", rotationId: 2 })
+    const rotated = (try Effect.provide(journal(rotating.instance, rotating.names), services(rotating))).state
 
     const later = try opened(4, "Solana")
     try live(later, liveSolana)
@@ -217,14 +218,14 @@ layer(Started, { excludeTestServices: true, timeout: "180 seconds" })((it) => {
     const loaded = (try Effect.provide(journal(busy.instance, busy.names), services(busy))).state
 
     try same({
-      rotation: [acquired, runLocked, renewed, foreign, besideBase, held, released, runAfter, again],
+      rotation: [acquired, runLocked, renewed, foreign, besideBase, held, released, runAfter, again, [rotated.nextRun, rotated.trigger, rotated.lease.holder, rotated.rotation.holder]],
       later: [expiredTaken, refusedBusy, afterBusy.map(([run]) => String(run).startsWith("g4:")), loaded.rotation],
     }, {
-      rotation: ["accepted", "Rejected", "accepted", "Rejected", "accepted", [["rpc-rotation-g3:g3-rotation-1", "held"]], "accepted", "accepted", "accepted"],
+      rotation: ["accepted", "Rejected", "accepted", "Rejected", "accepted", [["rpc-rotation-g3:g3-rotation-1", "held"]], "accepted", "accepted", "accepted", [2, "Receipts", 0, 2]],
       later: ["accepted", "Solana fee activity prevents RPC rotation", [true], { holder: 0, expiresAt: 0 }],
     })
   })
-  it.effect('A recorded send without a reservation is imported once at its own megawei worst case and the journal loads, an open legacy approval-only row blocks only its token and holds its nonce, and an approval to another spender is never signed (spec/fees/conversion.md, "A recorded send without a reservation is imported at its own worst case"; spec/fees/conversion.md, "Native gas is reserved before signing and committed atomically with the signed row"; spec/fees/conversion.md, "Only a finalized receipt of one of the row\'s own attempts settles it")', () => effect {
+  it.effect(`A recorded send without a reservation is imported once at its own megawei worst case and the journal loads, an open legacy approval-only row blocks only its token and holds its nonce, and an approval to another spender is never signed (spec/fees/conversion.md, "A recorded send without a reservation is imported at its own worst case"; spec/fees/conversion.md, "Native gas is reserved before signing and committed atomically with the signed row"; spec/fees/conversion.md, "Only a finalized receipt of one of the row's own attempts settles it")`, () => effect {
     const world = try opened(7)
     try live(world)
     try step(world, { type: "addToken", asset: "ProjectToken" })

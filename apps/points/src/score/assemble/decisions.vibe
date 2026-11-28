@@ -5,7 +5,7 @@ import { MergeResolution, mergeResolutionLineCounts } from "@repo/platform/git/e
 import type { SourceDecision } from "@repo/ports/points"
 import type { AssessmentSource } from "../../../gen/points__scoringPolicy.ts"
 import { AssemblyRefused } from "../../collect/run/pipeline.vibe"
-import type { Assessment, ChangedFile, FileAttribution, JointClaim, JointDecision, JointUnit, ReviewValue } from "../facts.vibe"
+import type { ChangedFile, ClosedAssessment, FileAttribution, JointClaim, JointDecision, JointUnit, ReviewValue } from "../facts.vibe"
 import { compareCodeUnits } from "../facts.vibe"
 import { JointEvidence, type LineCounts } from "./lines.vibe"
 
@@ -90,11 +90,10 @@ export interface AcceptedSource {
   readonly id: string
   readonly repository: string
   readonly acceptedAt: string
-  readonly merged: boolean
 }
 
 export interface Assessed {
-  readonly assessment: Assessment | null
+  readonly assessment: ClosedAssessment | null
   readonly reviewValues: ReadonlyArray<ReviewValue>
 }
 
@@ -103,12 +102,11 @@ const unassessed: Assessed = { assessment: null, reviewValues: [] }
 export effect function assessmentOf(found: ValueDecision | undefined, source: AcceptedSource, assessmentSource: AssessmentSource) {
   const record = found?.record
   if (found === undefined || record === undefined || found.latestDigest === null) return unassessed
-  if (record.repository.toLowerCase() !== source.repository.toLowerCase() || record.occurredAt !== source.acceptedAt || (source.merged && record.assessment.tier === null)) {
+  if (record.repository.toLowerCase() !== source.repository.toLowerCase() || record.occurredAt !== source.acceptedAt) {
     throw new AssemblyRefused({ message: decisionMismatch })
   }
   const reviewValues: ReadonlyArray<ReviewValue> = record.assessment.reviews.map((review) => ({ reviewId: review.sourceId, tier: review.tier, finding: review.finding, outcome: review.outcome }))
-  if (record.assessment.tier === null) return { assessment: null, reviewValues } satisfies Assessed
-  const assessment: Assessment = {
+  const assessment: ClosedAssessment = {
     tier: record.assessment.tier,
     source: assessmentSource,
     digest: found.latestDigest,
@@ -220,6 +218,8 @@ schema JointWire {
     readonly model: Schema.Unknown
     readonly sources: ReadonlyArray<{ readonly pullRequestNodeId: string }>
     readonly units: ReadonlyArray<JointUnitWire>
+    readonly legacyPredecessors?: ReadonlyArray<string>
+    readonly supersedes?: ReadonlyArray<string>
   }
   readonly evidence: {
     readonly sources: ReadonlyArray<{ readonly evidence: SourceEvidence }>
@@ -249,6 +249,9 @@ export interface JointRead {
   readonly decision: JointDecision
   readonly indexed: ReadonlyArray<string>
   readonly sources: ReadonlyArray<JointSource>
+  readonly history: ReadonlyArray<HistoryRow>
+  readonly legacyPredecessors: ReadonlyArray<string>
+  readonly supersedes: ReadonlyArray<string>
 }
 
 type ValueLines = (file: unknown) => LineCounts | undefined
@@ -372,5 +375,12 @@ export effect function jointOf(row: SourceDecision, sourceAt: (acceptedAt: strin
     members: sources.map((source) => ({ pullId: source.pull.node_id, head: source.pull.head.sha, acceptedAt: source.acceptedAt, indirect: indirect.has(source.pull.node_id) })),
     units,
   }
-  return { decision, indexed: wire.record.sources.map((source) => source.pullRequestNodeId), sources } satisfies JointRead
+  return {
+    decision,
+    indexed: wire.record.sources.map((source) => source.pullRequestNodeId),
+    sources,
+    history: wire.history,
+    legacyPredecessors: wire.record.legacyPredecessors ?? [],
+    supersedes: wire.record.supersedes ?? [],
+  } satisfies JointRead
 }

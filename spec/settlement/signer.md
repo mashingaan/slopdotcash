@@ -190,6 +190,8 @@ pure def retireReverted(b: Binding, receipt: FinalizedOutcome): Binding =
 
 ### Both possible winners stay retained
 
+Intent numbers start at zero and never decrease, and every phase after unbound carries a positive intent.
+
 ```quint
 pure def alwaysCanonicalRetained(b: Binding): bool = (b.phase == Bound or b.phase == Cancelled) implies
   b.finalizedHeight > 0 and (b.canonical == b.bindingAttempt or b.canonical == b.cancellationAttempt)
@@ -202,7 +204,7 @@ pure def stepIntentsGrow(before: Binding, after: Binding): bool = after.latestIn
 pure def alwaysUnsignedHasNoAttempt(b: Binding): bool =
   (b.phase == Unbound or b.phase == Authorized) implies
     b.bindingAttempt == 0 and b.signedAuthority == 0 and b.cancellationAttempt == 0
-pure def alwaysIntentKnown(b: Binding): bool = b.intent <= b.latestIntent and (b.phase != Unbound implies b.intent > 0)
+pure def alwaysIntentKnown(b: Binding): bool = b.intent >= 0 and b.intent <= b.latestIntent and (b.phase != Unbound implies b.intent > 0)
 pure def sometimesOldBindingWins(b: Binding): bool = b.phase == Bound and b.cancellationAttempt > 0
 pure def sometimesCancellationWins(b: Binding): bool = b.phase == Cancelled
 pure def sometimesRetiredThenRebound(b: Binding): bool = b.phase == Bound and b.retired.length() > 0
@@ -377,19 +379,26 @@ pure def validRunBatch(candidates: List[BindingCandidate], batch: List[BindingCa
 A test stack signs for registry test networks only. A production stack signs
 for registry mainnets only, only while that network's mainnet execution flag
 is on, and only as the identity attester: it refuses the relayer (pay) role.
-The flags are reviewed configuration (`mainnet-execution.mjs`, changed only
-through a reviewed pull request), not a product rule: the laws below hold for
-every configuration. The reviewed configuration today activates only Base
-mainnet (owner activation of 24 October 2026); a later reviewed activation
-changes `reviewedActivation`, not these rules. A configuration naming a test
-network activates nothing.
+The reviewed production configuration enables Base (owner decision, 24 October
+2026), Solana and Robinhood Chain (operator decision, 14 November 2026).
+Ethereum stays disabled. PRD section 11 records the 16 November finalized
+payouts as the qualification evidence for Solana and Robinhood Chain. Change
+`reviewedActivation` only through a reviewed pull request with explicit
+activation for that network. The signing laws below apply to every
+configuration, and a configuration naming a test network cannot activate it.
+
+Staging Pages uses the reviewed Solana devnet test attester for ordinary
+binding preparation and completion. The binding entrypoint refuses private
+binding paths on the test stack. Production Pages uses the mainnet attester
+for ordinary and private binding, subject to the corresponding deployment
+pins.
 
 ```quint
 type Stack = TestStack | ProductionStack
 type ServiceNetwork = BaseMainnet | EthereumMainnet | RobinhoodMainnet | SolanaMainnet | BaseSepolia | RobinhoodTestnet | EthereumSepolia | SolanaDevnet | SolanaTestnet
 pure def mainnet(network: ServiceNetwork): bool =
   network == BaseMainnet or network == EthereumMainnet or network == RobinhoodMainnet or network == SolanaMainnet
-pure val reviewedActivation: List[ServiceNetwork] = List(BaseMainnet)
+pure val reviewedActivation: List[ServiceNetwork] = List(BaseMainnet, SolanaMainnet, RobinhoodMainnet)
 pure def mainnetExecution(activation: List[ServiceNetwork], network: ServiceNetwork): bool = mainnet(network) and activation.includes(network)
 pure def stackMaySign(activation: List[ServiceNetwork], stack: Stack, network: ServiceNetwork, operation: Operation): bool =
   if (stack == TestStack) not(mainnet(network)) and (permittedOperation(IdentityAttester, operation) or operation == Pay)
@@ -428,4 +437,39 @@ pure val receiptValues = Set({ attempt: 1, reverted: true, block: 5, canonicalBl
   { attempt: 1, reverted: false, block: 5, canonicalBlock: 5, bindingLanded: false },
   { attempt: 2, reverted: true, block: 5, canonicalBlock: 5, bindingLanded: false },
   { attempt: 1, reverted: true, block: 5, canonicalBlock: 5, bindingLanded: true })
+pure val eval_witness_sometimesExpiredBindingCancelled = (
+  ("recordIntent", 1, "account"),
+  ("authorize", 1, { wallet: "wallet", signer: "wallet", intent: 1 }, 5, "account"),
+  ("signBinding", 0, 1, 1, "attester"),
+  ("observeFinalizedTime", 6, "attester"),
+  ("cancelBinding", 0, 2, 0, "attester", "", "attester"),
+  ("finalizeCancellation", 2, 1, "account"))
+pure val eval_witness_sometimesExternalWinnerReconciled = (
+  ("recordIntent", 1, "account"),
+  ("authorize", 1, { wallet: "wallet", signer: "wallet", intent: 1 }, 0, "account"),
+  ("signBinding", 0, 1, 1, "attester"),
+  ("reconcileWinner", { original: 1, winner: 3, reasonLength: 20, audited: true }, winnerSample, "operator"))
+pure val eval_witness_sometimesOldBindingWins = (
+  ("recordIntent", 1, "account"),
+  ("authorize", 1, { wallet: "wallet", signer: "wallet", intent: 1 }, 0, "account"),
+  ("signBinding", 0, 1, 1, "attester"),
+  ("recordIntent", 2, "account"),
+  ("cancelBinding", 0, 2, 0, "attester", "", "attester"),
+  ("finalizeBinding", 1, 1, "account"))
+pure val eval_witness_sometimesCancellationWins = (
+  ("recordIntent", 1, "account"),
+  ("authorize", 1, { wallet: "wallet", signer: "wallet", intent: 1 }, 0, "account"),
+  ("signBinding", 0, 1, 1, "attester"),
+  ("recordIntent", 2, "account"),
+  ("cancelBinding", 0, 2, 0, "attester", "", "attester"),
+  ("finalizeCancellation", 2, 1, "account"))
+pure val eval_witness_sometimesRetiredThenRebound = (
+  ("recordIntent", 1, "account"),
+  ("authorize", 1, { wallet: "wallet", signer: "wallet", intent: 1 }, 0, "account"),
+  ("signBinding", 0, 1, 1, "attester"),
+  ("retireReverted", { attempt: 1, reverted: true, block: 5, canonicalBlock: 5, bindingLanded: false }, "account"),
+  ("recordIntent", 2, "account"),
+  ("authorize", 1, { wallet: "wallet", signer: "wallet", intent: 2 }, 0, "account"),
+  ("signBinding", 1, 2, 1, "attester"),
+  ("finalizeBinding", 2, 6, "account"))
 ```

@@ -497,7 +497,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
     }))
   }))
 
-  it.effect('Rotate the fee-converter RPC only to a qualified Robinhood endpoint (spec/operations/robinhoodRpcRotation.md, "Story: Rotate the fee converter\'s Robinhood RPC only to a qualified, independent endpoint from the pinned version"; spec/operations/robinhoodRpcRotation.md, "A rotation is admitted only on trusted main from a manual dispatch with the release enabled and an exact expected version"; spec/operations/robinhoodRpcRotation.md, "The candidate is an HTTPS endpoint without credentials, independent of the public reference"; spec/operations/robinhoodRpcRotation.md, "The expected version is the only active version, tagged with this source and published without a rotation"; spec/operations/robinhoodRpcRotation.md, "The candidate qualifies only on a finalized chain-4663 read that an independent RPC confirms at the same canonical block"; spec/operations/robinhoodRpcRotation.md, "Upload binds exactly one new version with only the candidate secret, rechecks the pin, the quiet journal and live main, and activates it at 100%"; spec/operations/robinhoodRpcRotation.md, "Only a readback of the same Worker at the candidate with the release message confirms the rotation"; spec/operations/rpcRotationRun.md, "Story: A rotation run changes one endpoint and never counts as a release"; spec/operations/rpcRotationRun.md, "A rotation run prepares only on main from a manual dispatch"; spec/operations/rpcRotationRun.md, "A rotation run writes only its own candidate version, and a normal run never writes one"; spec/operations/rpcRotationRun.md, "A confirmed rotation ends as a confirmed rotation, and an uncertain activation is never a verified release"; spec/fees/solanaRpcRotation.md, "A candidate changes only the two Solana RPC secrets of the exact pinned version, and only that candidate is activated"; spec/fees/runtime.md, "The preflight refuses an incomplete live configuration"; spec/fees/runtime.md, "The release variable gates production publication, never a running Worker")', () => scoped(effect {
+  it.effect(`Rotate the fee-converter RPC only to a qualified Robinhood endpoint (spec/operations/robinhoodRpcRotation.md, "Story: Rotate the fee converter's Robinhood RPC only to a qualified, independent endpoint from the pinned version"; spec/operations/robinhoodRpcRotation.md, "A rotation is admitted only on trusted main from a manual dispatch with the release enabled and an exact expected version"; spec/operations/robinhoodRpcRotation.md, "The candidate is an HTTPS endpoint without credentials, independent of the public reference"; spec/operations/robinhoodRpcRotation.md, "The expected version is the only active version, tagged with this source and published without a rotation"; spec/operations/robinhoodRpcRotation.md, "The candidate qualifies only on a finalized chain-4663 read that an independent RPC confirms at the same canonical block"; spec/operations/robinhoodRpcRotation.md, "Upload binds exactly one new version with only the candidate secret, rechecks the pin, the quiet journal and live main, and activates it at 100%"; spec/operations/robinhoodRpcRotation.md, "Only a readback of the same Worker at the candidate with the release message confirms the rotation"; spec/operations/rpcRotationRun.md, "Story: A rotation run changes one endpoint and never counts as a release"; spec/operations/rpcRotationRun.md, "A rotation run prepares only on main from a manual dispatch"; spec/operations/rpcRotationRun.md, "A rotation run writes only its own candidate version, and a normal run never writes one"; spec/operations/rpcRotationRun.md, "A confirmed rotation ends as a confirmed rotation, and an uncertain activation is never a verified release"; spec/fees/solanaRpcRotation.md, "A candidate changes only the two Solana RPC secrets of the exact pinned version, and only that candidate is activated"; spec/fees/runtime.md, "The preflight refuses an incomplete live configuration"; spec/fees/runtime.md, "The release variable gates production publication, never a running Worker")`, () => scoped(effect {
     const fs = try FileSystem.FileSystem
     const files = try Path.Path
     const directory = try fs.makeTempDirectoryScoped({ prefix: "slop-rpc-rotation-" })
@@ -599,7 +599,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
 
     const insecure = try rotate({ ...environment, SLOP_ROBINHOOD_RPC_REPLACEMENT: "http://candidate-rpc.test/v1/journey" }, robinhood, robinhood)
     const reference = try rotate({ ...environment, SLOP_ROBINHOOD_RPC_REPLACEMENT: `${referenceRpc}/` }, robinhood, robinhood)
-    const untrusted = try rotate({ ...environment, GITHUB_REF: "refs/heads/development" }, robinhood, robinhood)
+    const untrusted = try rotate({ ...environment, GITHUB_REF: "refs/heads/develop" }, robinhood, robinhood)
     const pushed = try rotate({ ...environment, GITHUB_EVENT_NAME: "push" }, robinhood, robinhood)
     const disabled = try rotate({ ...environment, SLOP_FEE_CONVERTER_RELEASE: "" }, robinhood, robinhood)
     const qualified = try rotate(environment, robinhood, robinhood)
@@ -740,7 +740,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
       { SLOP_SLOPBOT_PRIOR_PROOF_RUN: "never-export" },
       { SLOP_SLOPBOT_EXPECTED_SOURCE: "a" },
       { SLOP_SLOPBOT_EXPECTED_SOURCE: "A".repeat(40) },
-      { GITHUB_REF: "refs/heads/development" },
+      { GITHUB_REF: "refs/heads/develop" },
     ]
     const selections: Array<{ readonly outcome: string; readonly calls: number; readonly report: boolean }> = []
     for (const changed of mixed) {
@@ -833,7 +833,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
       },
     }))
   }))
-  it.effect('Witness the installation quota with a temporary metadata-only grant (spec/operations/slopbotQuotaWitness.md, "Story: Witness the installation quota with a temporary metadata-only grant"; spec/operations/slopbotQuotaWitness.md, "Only a manual main run in the protected environment, bound to the exact registry revision, may mint"; spec/operations/slopbotQuotaWitness.md, "The token is minted for the one repository with exactly the mode\'s read grant, and any other grant is revoked unused"; spec/operations/slopbotQuotaWitness.md, "A quota reading is valid only when its windows agree on one public repository and the named commit"; spec/operations/slopbotQuotaWitness.md, "Every minted grant is revoked, and only a verified reading with a 204 revocation writes the receipt")', () => scoped(effect {
+  it.effect(`Witness the installation quota with a temporary metadata-only grant (spec/operations/slopbotQuotaWitness.md, "Story: Witness the installation quota with a temporary metadata-only grant"; spec/operations/slopbotQuotaWitness.md, "Only a manual main run in the protected environment, bound to the exact registry revision, may mint"; spec/operations/slopbotQuotaWitness.md, "The token is minted for the one repository with exactly the mode's read grant, and any other grant is revoked unused"; spec/operations/slopbotQuotaWitness.md, "A quota reading is valid only when its windows agree on one public repository and the named commit"; spec/operations/slopbotQuotaWitness.md, "Every minted grant is revoked, and only a verified reading with a 204 revocation writes the receipt")`, () => scoped(effect {
     const fs = try FileSystem.FileSystem
     const files = try Path.Path
     const runnerTemp = try fs.makeTempDirectoryScoped({ prefix: "slop-app-quota-" })
@@ -868,7 +868,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
     const wrongGrant = try witnessed(run, { refusal: "grant" })
     const foreign = try witnessed({ ...run, SLOP_QUOTA_COMMIT_WITNESS: "slop367", GITHUB_REPOSITORY: "sample/other" }, { commit: quotaCommits.slop367 })
     const unreviewed = try witnessed({ ...run, SLOP_QUOTA_COMMIT_WITNESS: "f".repeat(40) })
-    const development = try witnessed({ ...run, GITHUB_REF: "refs/heads/development" })
+    const staging = try witnessed({ ...run, GITHUB_REF: "refs/heads/develop" })
     const otherApp = try witnessed({ ...run, SLOPBOT_APP_ID: "44" })
     const staleManifest = try witnessed({ ...run, SLOP_QUOTA_MANIFEST_SHA256: "b".repeat(64) })
     const secondRepository = try witnessed(run, { refusal: "repository" })
@@ -889,7 +889,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
       wrongGrant: { ...revokedWithout(wrongGrant), readQuota: readQuota(wrongGrant) },
       foreign: nothing(foreign),
       unreviewed: nothing(unreviewed),
-      development: nothing(development),
+      staging: nothing(staging),
       otherApp: nothing(otherApp),
       staleManifest: nothing(staleManifest),
       secondRepository: revokedWithout(secondRepository),
@@ -938,7 +938,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
       wrongGrant: { outcome: refused, last: "DELETE /installation/token", written: false, readQuota: false },
       foreign: { outcome: refused, calls: ["GET /api/v1/projects/example"], written: false },
       unreviewed: { outcome: refused, calls: [], written: false },
-      development: { outcome: refused, calls: [], written: false },
+      staging: { outcome: refused, calls: [], written: false },
       otherApp: { outcome: refused, calls: [], written: false },
       staleManifest: { outcome: refused, calls: ["GET /api/v1/projects/example"], written: false },
       secondRepository: { outcome: refused, last: "DELETE /installation/token", written: false },
@@ -948,7 +948,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, syste
     }))
   }))
 
-  it.effect('Staging binds each website sign-in flow to the browser that started it (spec/operations/release.md, "Served bytes are verified against the deployment\'s own source")', () => scoped(effect {
+  it.effect(`Staging binds each website sign-in flow to the browser that started it (spec/operations/release.md, "Served bytes are verified against the deployment's own source")`, () => scoped(effect {
     const clientId = "Iv1.staging"
     const probed = (scenario: StagingScenario) => effect {
       const calls: string[] = []

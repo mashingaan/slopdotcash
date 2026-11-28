@@ -78,6 +78,7 @@ function AwardsAndPayments({ account, consent }: { account: PaymentsAccount; con
               network={payment.network}
               projectId={payment.projectId}
               amount={netAmountProps(payment)}
+              note={payment.contributionMonth ? formatCycleMonth(payment.contributionMonth) : undefined}
               status={paymentStatus(payment)}
               statusTitle={payment.deliveryState === "needs_wallet" ? `Awaiting wallet: add or confirm your ${CHAIN_NAMES[payment.chain]} wallet` : undefined}
               statusHref={payment.deliveryState === "needs_wallet" ? "/account#wallets" : undefined}
@@ -183,6 +184,7 @@ export function PayoutsPage({ runtime }: PageProps) {
   const feed = useFeed(runtime, `payouts:${actor}`, followPayouts);
   const read = feed.value?.read;
   const account = feed.value?.account;
+  const currentAccount = feed.settled && !feed.failed && read?.kind === "ready" ? read.account : undefined;
   return (
     <PayoutsView
       loading={!feed.settled}
@@ -191,7 +193,7 @@ export function PayoutsPage({ runtime }: PageProps) {
       problem={read?.kind === "failed" ? read.message : feed.failed ? payoutMessages.privateUnavailable : undefined}
       account={account}
       onRetry={feed.restart}
-      consent={account ? (payment) => <PayoutConsent runtime={runtime} account={account} payment={payment} onAccessLost={(lost) => feed.publish(lostShown(lost))} /> : undefined}
+      consent={currentAccount ? (payment) => <PayoutConsent runtime={runtime} account={currentAccount} payment={payment} onAccessLost={(lost) => feed.publish(lostShown(lost))} onRefresh={feed.restart} /> : undefined}
       allocation={account ? <AllocationSection runtime={runtime} account={account} /> : undefined}
       referrals={actor !== "" ? <ReferralClaims runtime={runtime} githubId={actor} /> : undefined}
     />

@@ -416,6 +416,11 @@ gate whose payment was withdrawn (unless a fresh claim holds it), and an
 asked, unpaid gate whose project no longer has the setting on. Each gate is
 claimed, its timer set ten minutes ahead, before its job is sent, so an
 overlapping run does not queue it twice; the job sets the next time itself.
+A job that finds the installation removed or suspended, or cannot read the
+pull request, decides nothing and sets that time a day ahead
+(`recheckSeconds`), so gates that cannot be checked do not take every run
+from the checks that can; a paid gate whose payment was withdrawn keeps the
+claim's time, because its clause above passes over any later one.
 A webhook for a paid pull request with no outcome queues the same check.
 An unpaid fee never closes a pull request, and a failure of a fee step is
 not a review attempt.
@@ -484,8 +489,31 @@ pure val gValues = Set(initial, { ...initial, gate: Recorded, updatedAt: 1793491
   { ...initial, gate: Paid, commentId: 41, labelPaid: true, updatedAt: 1793491200,
     feeItem: { ...askedItem, paid: true, paidAt: 1793491200 } },
   { ...initial, gate: Released, commentId: 41, updatedAt: 1793491200 })
-pure val weight_claimAsk = 6
-pure val weight_confirmAsk = 6
-pure val weight_observePaid = 6
-pure val weight_refreshPaid = 6
+pure val weight_claimAsk = 2
+pure val weight_confirmAsk = 2
+pure val weight_observePaid = 2
+pure val weight_refreshPaid = 2
+pure val eval_witness_sometimesReleasedReviewQueued = (
+  ("claimAsk", liveFacts),
+  ("confirmAsk", 41),
+  ("releaseChecked", { ...liveFacts, feeSetting: S::feeSettingAbsent, settingSince: 0 }, openPull, 41)
+)
+pure val eval_witness_sometimesAskedAgain = (
+  ("claimAsk", liveFacts),
+  ("confirmAsk", 41),
+  ("observePaid", 1793491200),
+  ("refreshPaid", liveFacts, openPull, 41),
+  "observeWithdrawn",
+  ("askAgain", liveFacts, openPull, 41)
+)
+pure val eval_witness_sometimesRefunded = (
+  ("claimAsk", liveFacts),
+  ("confirmAsk", 41),
+  ("observePaid", 1793491200),
+  ("elapse", 1209600),
+  ("refreshPaid", liveFacts, { ...openPull, open: false, closedAt: 1793491300 }, 41),
+  "reopenKept",
+  ("refreshPaid", liveFacts, { ...openPull, open: false, merged: true, closedAt: 1793491300 }, 41),
+  ("observeSettled", Refunded)
+)
 ```

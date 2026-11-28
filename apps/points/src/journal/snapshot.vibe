@@ -1,17 +1,19 @@
-// spec/points/journal.md, "Work units are formed, promoted and accepted inside the journal"; spec/points/journal.md, "One current accepted unit is credited once with its whole value"; spec/points/journal.md, "One verified accepted source creates one first revision per key"; spec/points/journal.md, "A recorded award follows the latest complete snapshot's score"; spec/points/journal.md, "A source re-scored by the ingestion producer appends a reassessment"; spec/points/journal.md, "A complete newer snapshot zeroes superseded credit inside its window"; spec/points/journal.md, "A later assessment that reaches an October-protected source holds the overlapping work and records each hold"; spec/points/journal.md, "Revisions bind a key, a recorded rule and a reconciling decision"; spec/points/workUnits.md, "Acceptance and freezing follow the accepted merge and the reward month"
+// spec/points/journal.md, "Work units are formed, promoted and accepted inside the journal"; spec/points/journal.md, "One current accepted unit is credited once with its whole value"; spec/points/journal.md, "One verified accepted source creates one first revision per key"; spec/points/journal.md, "Only an exact fresh collection can journal an unseen allocated review omitted from its rolling score"; spec/points/journal.md, "A recorded award follows the latest complete snapshot's score"; spec/points/journal.md, "A source re-scored by the ingestion producer appends a reassessment"; spec/points/journal.md, "A complete newer snapshot zeroes superseded credit inside its window"; spec/points/journal.md, "A later assessment that reaches an October-protected source holds the overlapping work and records each hold"; spec/points/journal.md, "Revisions bind a key, a recorded rule and a reconciling decision"; spec/points/workUnits.md, "Acceptance and freezing follow the accepted merge and the reward month"
 import { isoAt, millisOf } from "@repo/platform/clock"
 import { type ImplementationAllocation, type LeaderboardSnapshot, type ScoreEvent, type ValueCoverage, valueScoringApprovedHistoryFrom } from "../client/snapshot/schema.vibe"
-import { pointsOfThirdsText } from "../client/units/scoreUnits.ts"
+import { implementationShares } from "../client/snapshot/shares.vibe"
+import { POINTS_PER_THIRD, pointsOfThirdsText } from "../client/units/scoreUnits.ts"
 import type { Award, Revision as Row } from "../kernels/records/canonical.ts"
 import { pointKey } from "../kernels/records/ids.vibe"
 import { instantOf } from "../kernels/records/instants.ts"
+import { workUnitSlug } from "../score/facts.vibe"
 import {
   type Decision, type Event, type JointHoldInput, type JointHoldReason, type SourceActor, type SourceCoverage, type SourceRule, type Supersession, implementationPoolHeld, jointHoldReason,
-  noDecision, octoberDuplicateRetirementReason, octoberOriginalContributorReason, reviewedSourceHeld, unassessedSourceHeld, verifiedAllocationReason,
+  freshSnapshotMatches, noDecision, octoberDuplicateRetirementReason, octoberOriginalContributorReason, octoberProtectionReason, reviewedSourceHeld, unassessedSourceHeld, unseenOmittedReview, verifiedAllocationReason,
 } from "../../gen/points__journal.effect.vibe"
 import type { Provenance as Phase, Scored } from "../../gen/points__scoringPolicy.ts"
 import { findRepository } from "../client/snapshot/checks.vibe"
-import { type Repositories, type Store, advanceTo, bandOf, command, countsFromDay, countsFromOf, hold, instant, jointUnit, ownUnit, projectOf, ruleOf, unitNameOf, workCounts } from "./ledger.vibe"
+import { type Repositories, type Store, advanceTo, bandOf, command, countsFromDay, countsFromOf, hold, instant, jointUnit, ownUnit, projectOf, reviewIdentity, ruleOf, unitNameOf, workCounts } from "./ledger.vibe"
 import { reconcilePenalties } from "./penalties.vibe"
 import { appended, commit, decisionSourceOf, flush, rowsOf, sameAward, sendAll } from "./rows.vibe"
 
@@ -26,7 +28,6 @@ export const octoberOriginalContributorDecision = octoberOriginalContributorReas
 export const octoberDuplicateRetirementDecision = octoberDuplicateRetirementReason
 export const verifiedHistoricalAllocationDecision = verifiedAllocationReason
 
-const octoberDecisions = new Set([octoberOriginalContributorDecision, octoberDuplicateRetirementDecision])
 const unassessedCoverage = new Set(["missing", "legacy-policy"])
 const changedLineCount = /^(0|[1-9][0-9]*)$/u
 const omittedBeforePolicy = "review-credit-before-policy"
@@ -132,7 +133,19 @@ function changedLines(allocation: ImplementationAllocation | undefined) {
   return lines
 }
 
-function lineEvidence(coverage: ReadonlyMap<string, ValueCoverage>, members: ReadonlyArray<Credited>) {
+function matchingLines(allocation: ImplementationAllocation | undefined, members: ReadonlyArray<Credited>) {
+  const lines = changedLines(allocation)
+  if (allocation === undefined || lines === undefined || !Number.isSafeInteger(allocation.totalScoreThirds) || allocation.totalScoreThirds < 1) return undefined
+  const logins = new Map(allocation.weights.map(({ actorNodeId, actorLogin }) => [actorNodeId, actorLogin] as const))
+  if (members.some(({ award }) => logins.get(award.actor.id) !== award.actor.login)) return undefined
+  const amounts = new Map(members.map(({ award }) => [award.actor.id, award.amount / POINTS_PER_THIRD] as const))
+  if (amounts.size !== members.length) return undefined
+  const weights = [...lines].map(([actorNodeId, count]) => ({ actorNodeId, lines: count }))
+  const shares = implementationShares(allocation.totalScoreThirds, weights)
+  return shares !== undefined && weights.every(({ actorNodeId }, index) => shares[index] === (amounts.get(actorNodeId) ?? 0)) ? lines : undefined
+}
+
+function groupLines(coverage: ReadonlyMap<string, ValueCoverage>, members: ReadonlyArray<Credited>) {
   const actors = new Set(members.map(({ award }) => award.actor.id))
   for (const { award } of members) {
     const lines = changedLines(coverage.get(award.sourceId)?.implementationAllocation)
@@ -141,10 +154,25 @@ function lineEvidence(coverage: ReadonlyMap<string, ValueCoverage>, members: Rea
   return undefined
 }
 
+effect function allocationTemplates(allocation: ImplementationAllocation, first: Credited, current: ReadonlyArray<Credited>, prior: ReadonlyArray<Row>) {
+  const currentByActor = new Map(current.map(({ award }) => [award.actor.id, award] as const))
+  const priorByActor = new Map(prior.map(({ award }) => [award.actor.id, award] as const))
+  const templates = new Map<string, Award>()
+  for (const weight of allocation.weights) {
+    const currentAward = currentByActor.get(weight.actorNodeId) ?? {
+      ...first.award,
+      key: try pointKey({ projectId: first.award.projectId, actorId: weight.actorNodeId, category: "merged-pull-request", sourceId: first.award.sourceId }),
+      actor: { id: weight.actorNodeId, login: weight.actorLogin },
+    }
+    templates.set(weight.actorNodeId, { ...(priorByActor.get(weight.actorNodeId) ?? currentAward), actor: currentAward.actor })
+  }
+  return templates
+}
+
 function octoberHeld(store: Store) {
   const held = new Set<string>()
   for (const { award, decision } of store.latest.values()) {
-    if (award.category === "merged-pull-request" && award.occurredAt.startsWith("2026-10-") && octoberDecisions.has(decision?.reason ?? "")) {
+    if (award.category === "merged-pull-request" && award.occurredAt.startsWith("2026-10-") && octoberProtectionReason(decision?.reason ?? "")) {
       held.add(sourceKey(award.projectId, award.sourceId))
     }
   }
@@ -287,6 +315,19 @@ effect function supersessions(store: Store, repositories: Repositories, snapshot
       joints.set(`${event.repository}\u0000${source}`, event)
     }
   }
+  const successorDecisions = new Map<string, Superseding | null>()
+  const explicitSupersessions = new Map<string, Superseding>()
+  for (const row of snapshot.valueAssessmentSupersessions ?? []) {
+    let decision = successorDecisions.get(row.successorDigest)
+    if (decision === undefined) {
+      const candidate = snapshot.ledger
+        .filter((event) => event.category === "merged-pull-request" && event.actor.kind === "User" && event.scoreDecisionSourceId === `value:${row.successorDigest}` && event.scoreDecisionAt !== undefined)
+        .sort((left, right) => left.id.localeCompare(right.id, "en"))[0]
+      decision = (try decidedBy(candidate)) ?? null
+      successorDecisions.set(row.successorDigest, decision)
+    }
+    if (decision !== null) explicitSupersessions.set(row.predecessorDigest, decision)
+  }
   const windowFrom = try instant(snapshot.window.from)
   const windowTo = try instant(snapshot.window.to)
   const policyFrom = instantOf(snapshot.valuePolicyEffectiveAt ?? "") ?? 0
@@ -296,6 +337,22 @@ effect function supersessions(store: Store, repositories: Repositories, snapshot
     const merged = award.category === "merged-pull-request"
     const source = sourceKey(award.projectId, award.sourceId)
     if (award.category === "substantive-review" && omitted.has(source)) continue
+    const supersedingDecision = merged && previous.decision?.sourceId.startsWith("value:") === true
+      ? explicitSupersessions.get(previous.decision.sourceId.slice(6))
+      : undefined
+    if (supersedingDecision !== undefined && supersedingDecision.sourceId !== previous.decision?.sourceId && award.amount > 0 &&
+      !owned.has(award.key) && !supplied.has(award.key) && projectCollected(repositories, snapshot, award.projectId, award.occurredAt.slice(0, 7))) {
+      found.push({
+        row: previous,
+        effectiveAt: supersedingDecision.effectiveAt,
+        supersession: {
+          snapshotDigest: digest, windowFrom, windowTo, policyFrom, supplied: [], projectCollected: true, heldPool: false, coverage: "CoverageAbsent",
+          invalidatesJoint: false, ownRecordAbsorbs: false, explicitSupersession: true, review: "NotOmitted",
+          decision: try supersededBy(store, supersedingDecision), preserveHeld,
+        },
+      })
+      continue
+    }
     const own = merged && (try unitNameOf(award)) === ownUnit(award.projectId, award.sourceId)
     const url = URL.parse(award.sourceUrl)
     const match = url?.origin === "https://github.com" ? pullUrl.exec(url.pathname) : null
@@ -328,7 +385,7 @@ effect function supersessions(store: Store, repositories: Repositories, snapshot
       effectiveAt: chosen?.effectiveAt ?? store.generatedAt,
       supersession: {
         snapshotDigest: digest, windowFrom, windowTo, policyFrom, supplied: [], projectCollected: true, heldPool: false, coverage: coverageState,
-        invalidatesJoint: invalidated !== undefined, ownRecordAbsorbs: absorbs, review: adverse ? "AdverseExclusion" : "NotOmitted",
+        invalidatesJoint: invalidated !== undefined, ownRecordAbsorbs: absorbs, explicitSupersession: false, review: adverse ? "AdverseExclusion" : "NotOmitted",
         decision: try supersededBy(store, chosen), preserveHeld,
       },
     })
@@ -382,26 +439,16 @@ effect function zeroSupersededCredit(store: Store, buffer: Row[], found: Readonl
 
 effect function reallocateFromCoverage(store: Store, snapshot: LeaderboardSnapshot, digest: string, recordedAt: string, coverage: ValueCoverage, projectId: string, prior: ReadonlyArray<Row>, current: ReadonlyArray<Credited>, unavailable: ReadonlySet<string>) {
   const allocation = coverage.implementationAllocation
-  const lines = changedLines(allocation)
+  const lines = matchingLines(allocation, current)
   const [first] = current
-  if (allocation === undefined || lines === undefined || first === undefined || unavailable.has(coverage.pullRequestId) || current.some(({ award }) => !lines.has(award.actor.id))) return []
+  if (allocation === undefined || lines === undefined || first === undefined || unavailable.has(coverage.pullRequestId)) return []
   for (const award of [...prior.map((row) => row.award), ...current.map((item) => item.award)]) {
     if (award.key !== (try pointKey({ projectId: award.projectId, actorId: award.actor.id, category: award.category, sourceId: award.sourceId }))) return []
   }
   if (prior.some((row) => row.recordedAt > snapshot.generatedAt || row.award.occurredAt !== first.award.occurredAt ||
     row.award.occurredAt < snapshot.window.from || row.award.occurredAt >= snapshot.window.to)) return []
   const unit = ownUnit(projectId, coverage.pullRequestId)
-  const currentByActor = new Map(current.map(({ award }) => [award.actor.id, award] as const))
-  const priorByActor = new Map(prior.map(({ award }) => [award.actor.id, award] as const))
-  const templates = new Map<string, Award>()
-  for (const weight of allocation.weights) {
-    const currentAward = currentByActor.get(weight.actorNodeId) ?? {
-      ...first.award,
-      key: try pointKey({ projectId, actorId: weight.actorNodeId, category: "merged-pull-request", sourceId: coverage.pullRequestId }),
-      actor: { id: weight.actorNodeId, login: weight.actorLogin },
-    }
-    templates.set(weight.actorNodeId, { ...(priorByActor.get(weight.actorNodeId) ?? currentAward), actor: currentAward.actor })
-  }
+  const templates = try allocationTemplates(allocation, first, current, prior)
   const opened = try command(store, { awards: [...templates.values()], units: [unit], sources: [coverage.pullRequestId] })
   const recorded = opened.names.units.get(unit)
   if (recorded === undefined || [...templates.values()].some((award) => opened.names.opaque.has(award.key)) || prior.some((row) => opened.names.opaque.has(row.award.key))) {
@@ -420,8 +467,19 @@ effect function reallocateFromCoverage(store: Store, snapshot: LeaderboardSnapsh
     .filter((row) => row.decision?.sourceId.startsWith("value:") === true)
     .sort((left, right) => right.recordedAt.localeCompare(left.recordedAt))[0]?.decision?.sourceId
   const provenance = { recordedAt, sourceDigest: digest, effectiveAt: snapshot.generatedAt, decisionSourceId: decisionSourceOf([valueSourceId, coverage.pullRequestId]) }
+  const existing = new Map(prior.filter(({ award }) => award.amount > 0).map(({ award }) => [award.actor.id, award] as const))
   const rows: Row[] = []
-  for (const revision of try appended(opened)) rows.push(...(try rowsOf(store, opened, revision, templates, provenance)))
+  for (const revision of try appended(opened)) {
+    const positive = revision.shares.filter((share) => share.points > 0)
+    const unchanged = positive.length === existing.size && positive.every((share) => {
+      const actor = opened.names.actorIds.get(share.actor) ?? ""
+      const recorded = existing.get(actor)
+      const template = templates.get(actor)
+      return recorded !== undefined && template !== undefined && sameAward(recorded, { ...template, amount: share.points, occurredAt: recorded.occurredAt })
+    })
+    if (unchanged) continue
+    rows.push(...(try rowsOf(store, opened, revision, templates, provenance)))
+  }
   return rows
 }
 
@@ -434,7 +492,12 @@ effect function creditUnitGroup(store: Store, repositories: Repositories, snapsh
     return []
   }
   const project = first.award.projectId
-  const opened = try command(store, { awards: members.map(({ award }) => award), units: [unit], sources: members.map(({ award }) => award.sourceId) })
+  const ordinary = unit === ownUnit(project, first.award.sourceId)
+  const allocation = !store.units.has(unit) && ordinary ? coverage.get(first.award.sourceId)?.implementationAllocation : undefined
+  const lines = ordinary ? matchingLines(allocation, members) : groupLines(coverage, members)
+  const templates = allocation === undefined || lines === undefined ? templatesOf(store, unit, members) : try allocationTemplates(allocation, first, members, [])
+  const sources = [...new Set(members.map(({ award }) => award.sourceId))]
+  const opened = try command(store, { awards: [...templates.values()], units: [unit], sources })
   if (members.some(({ award }) => opened.names.opaque.has(award.key)) || [...store.units.get(unit)?.keys ?? []].some((key) => opened.names.opaque.has(key))) {
     hold(store, { subject: unit, reason: "the recorded history of this work unit is outside the journal model", digest })
     return []
@@ -481,19 +544,18 @@ effect function creditUnitGroup(store: Store, repositories: Repositories, snapsh
     hold(store, { subject: unit, reason: "a first unit credit carries the value of its size band", digest })
     return []
   }
-  const lines = lineEvidence(coverage, members)
-  if (lines === undefined && members.length > 1) {
+  if (lines === undefined && (allocation !== undefined || members.length > 1)) {
     hold(store, { subject: unit, reason: "a shared unit credit needs complete changed-line evidence", digest })
     return []
   }
   const actors = new Map([...opened.names.actorIds].map(([id, actor]) => [actor, id] as const))
-  const recipients = members
-    .map(({ award }) => ({ actor: actors.get(award.actor.id) ?? 0, lines: lines?.get(award.actor.id) ?? 0 }))
+  const recipients = [...templates.keys()]
+    .map((actor) => ({ actor: actors.get(actor) ?? 0, lines: lines?.get(actor) ?? 0 }))
     .sort((left, right) => left.actor - right.actor)
   const occurredAt = try instant(first.award.occurredAt)
   const formed = state.units.nextId
   const events: Event[] = [
-    { type: "formUnit", g: { project, sources: members.map(({ award }) => opened.names.sources.get(award.sourceId) ?? 0), commits: [], band, hashesVerified: true, digest, promotion: { tag: "NotPromotion" } } },
+    { type: "formUnit", g: { project, sources: sources.map((source) => opened.names.sources.get(source) ?? 0), commits: [], band, hashesVerified: true, digest, promotion: { tag: "NotPromotion" } } },
     { type: "acceptUnit", unit: formed, at: occurredAt },
     { type: "creditUnit", c: {
       project, unit: formed, recipients, completeLines: lines !== undefined, occurredAt,
@@ -513,7 +575,7 @@ effect function creditUnitGroup(store: Store, repositories: Repositories, snapsh
     decisionSourceId: decisionSourceOf([first.event.scoreDecisionSourceId, first.award.sourceId]),
   }
   const rows: Row[] = []
-  for (const revision of try appended(opened)) rows.push(...(try rowsOf(store, opened, revision, templatesOf(store, unit, members), provenance)))
+  for (const revision of try appended(opened)) rows.push(...(try rowsOf(store, opened, revision, templates, provenance)))
   for (const row of rows) if (store.unitOfKey.get(row.award.key) === undefined) store.unitOfKey.set(row.award.key, unit)
   return rows
 }
@@ -582,7 +644,22 @@ export effect function creditAward(store: Store, repositories: Repositories, ite
   return rows
 }
 
-export interface SnapshotOptions { readonly preserveHeldImplementation?: boolean }
+function priorReviewers(store: Store, repositories: Repositories, credited: ReadonlyArray<Credited>) {
+  const reviewers = new Set<string>()
+  const record = (award: Award) => {
+    if (award.category !== "substantive-review" && award.category !== "evaluated-contribution") return
+    const pull = reviewIdentity(repositories.registry, award.sourceUrl)
+    if (pull !== undefined) reviewers.add(`${pull}\0${award.actor.id}`)
+  }
+  for (const { award } of store.latest.values()) record(award)
+  for (const { award } of credited) record(award)
+  return reviewers
+}
+
+export interface SnapshotOptions {
+  readonly preserveHeldImplementation?: boolean
+  readonly freshCollection?: boolean
+}
 
 export effect function applySnapshot(store: Store, repositories: Repositories, snapshot: LeaderboardSnapshot, digest: string, recordedAt: string, options: SnapshotOptions = {}) {
   if (store.coverage.some((entry) => entry.digest === digest)) return false
@@ -638,10 +715,64 @@ export effect function applySnapshot(store: Store, repositories: Repositories, s
     if (merged && award.provisional && unavailable.has(award.sourceId) && recorded) continue
     credited.push(item)
   }
+  const excludedReviews = new Set<string>()
+  for (const exclusion of snapshot.reviewExclusions ?? []) {
+    const projectId = projectOf(repositories, exclusion.repository)
+    if (projectId === undefined || exclusion.reason === omittedBeforePolicy || exclusion.reason === omittedOutsideWindow) continue
+    excludedReviews.add(sourceKey(projectId, exclusion.reviewId))
+  }
+  const supplied = new Set(credited.map((item) => item.award.key))
+  const omittedCredits = options.freshCollection === true ? snapshot.omittedReviewCredits ?? [] : []
+  const reviewers = omittedCredits.length === 0 ? new Set<string>() : priorReviewers(store, repositories, credited)
+  const suppliedSources = new Set(omittedCredits.length === 0 ? [] : credited.map(({ award }) => award.sourceId))
+  for (const credit of omittedCredits) {
+    if (credit.acceptedAt === undefined) continue
+    const projectId = projectOf(repositories, credit.repository)
+    if (projectId === undefined) throw new UnregisteredRepository({ repository: credit.repository })
+    if (credit.reviewer.kind !== "User") throw new ActorNotUser({ eventId: credit.id })
+    if (!Number.isSafeInteger(credit.scoreThirds) || credit.scoreThirds < 1) throw new ScoreNotExact({ eventId: credit.id })
+    if (!workCounts(repositories, credit.repository, credit.submittedAt) || !snapshot.repositories.some((repository) => repository.id === credit.repository && repository.projectId === projectId)) continue
+    const pull = reviewIdentity(repositories.registry, credit.url)
+    if (pull === undefined) continue
+    const reviewer = `${pull}\0${credit.reviewer.id}`
+    if (!unseenOmittedReview(store.keysBySource.has(credit.reviewId) || suppliedSources.has(credit.reviewId), reviewers.has(reviewer))) continue
+    const occurredAt = try isoAt(millisOf(credit.submittedAt))
+    const workUnitId = `wu_value_review_${workUnitSlug(credit.reviewId)}`
+    const award: Award = {
+      key: try pointKey({ projectId, actorId: credit.reviewer.id, category: "substantive-review", sourceId: credit.reviewId }),
+      actor: { id: credit.reviewer.id, login: credit.reviewer.login },
+      projectId,
+      category: "substantive-review",
+      amount: credit.scoreThirds * POINTS_PER_THIRD,
+      occurredAt,
+      sourceId: credit.reviewId,
+      sourceUrl: credit.url,
+      workUnitId,
+      provisional: true,
+    }
+    if (owned.has(award.key) || supplied.has(award.key) || store.latest.has(award.key) || excludedReviews.has(sourceKey(projectId, credit.reviewId))) continue
+    const event: ScoreEvent = {
+      id: credit.id,
+      actor: credit.reviewer,
+      category: "substantive-review",
+      points: credit.scoreThirds / 3,
+      scoreThirds: credit.scoreThirds,
+      workUnitId,
+      scoreDecisionSourceId: credit.scoreDecisionSourceId,
+      ...(credit.scoreDecisionAt === undefined ? {} : { scoreDecisionAt: credit.scoreDecisionAt }),
+      occurredAt,
+      repository: credit.repository,
+      source: { id: credit.reviewId, kind: "review", number: credit.pullRequestNumber, title: "", url: credit.url },
+      reason: credit.reason,
+    }
+    credited.push({ award, event, unit: ownUnit(projectId, credit.reviewId) })
+    supplied.add(award.key)
+    suppliedSources.add(credit.reviewId)
+    reviewers.add(reviewer)
+  }
   const ownRecordMerges = new Set(credited
     .filter((item) => item.award.category === "merged-pull-request" && item.unit === ownUnit(item.award.projectId, item.award.sourceId))
     .map((item) => sourceKey(item.award.projectId, item.award.sourceId)))
-  const supplied = new Set(credited.map((item) => item.award.key))
   const reconsidered = before.filter((row) => !holdsImplementation(row.award, row.decision?.sourceId))
   for (const [subject, reason] of withheld) hold(store, { subject, reason, digest })
   try zeroSupersededCredit(store, buffer, try supersessions(store, repositories, snapshot, digest, reconsidered, supplied, ownRecordMerges, owned, preserveHeld), digest, recordedAt)
@@ -661,10 +792,10 @@ export effect function applySnapshot(store: Store, repositories: Repositories, s
   return true
 }
 
-export effect function applySnapshots(store: Store, repositories: Repositories, snapshots: ReadonlyArray<{ readonly snapshot: LeaderboardSnapshot; readonly digest: string }>, recordedAt: string) {
+export effect function applySnapshots(store: Store, repositories: Repositories, snapshots: ReadonlyArray<{ readonly snapshot: LeaderboardSnapshot; readonly digest: string }>, recordedAt: string, freshSnapshot?: string) {
   let applied = 0
   for (const { snapshot, digest } of [...snapshots].sort((left, right) => left.snapshot.generatedAt.localeCompare(right.snapshot.generatedAt))) {
-    if (try applySnapshot(store, repositories, snapshot, digest, recordedAt)) applied += 1
+    if (try applySnapshot(store, repositories, snapshot, digest, recordedAt, { freshCollection: freshSnapshotMatches(freshSnapshot ?? "", digest) })) applied += 1
   }
   return applied
 }

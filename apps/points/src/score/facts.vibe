@@ -1,5 +1,6 @@
 // spec/points/scoringPolicy.md, "The acceptance instant selects the policy"; spec/points/authorship.md, "Commit identity, observations and line evidence remain bound together"; spec/points/authorship.md, "A fresh unassessed implementation is held when its acceptance repeats rewarded work or has no commit census"; spec/points/authorship.md, "Earlier accepted work owns its commits across windows, and a standalone assessment that overlaps it waits for joint review"
 import { isoAt, millisOf } from "@repo/platform/clock"
+import type { ImplementationAllocation } from "../client/snapshot/schema.vibe"
 import type { RetainedCopy } from "../../gen/points__authorship.ts"
 import type { ReferenceDiscussion } from "../../gen/points__referenceDiscussion.ts"
 import type { AssessmentSource, Permission } from "../../gen/points__scoringPolicy.ts"
@@ -83,6 +84,8 @@ export interface Assessment {
   readonly rationale: string
 }
 
+export type ClosedAssessment = Assessment | (Omit<Assessment, "tier"> & { readonly tier: null })
+
 export interface Authority {
   readonly maintainer: Actor
   readonly project: string
@@ -125,7 +128,13 @@ export interface ReviewValue {
   readonly outcome: string
 }
 
-export interface MergedPull {
+export interface AcceptanceMarkers {
+  readonly emptyAcceptanceMarker?: boolean
+  readonly acceptedOrdinaryCommitOid?: string
+  readonly acceptedLineCountsDiffer?: true
+}
+
+export interface MergedPull extends AcceptanceMarkers {
   readonly id: string
   readonly number: number
   readonly repository: string
@@ -143,8 +152,6 @@ export interface MergedPull {
   readonly externalPrize: boolean
   readonly traceUpload: boolean
   readonly automatedReviews: ReadonlyArray<AutomatedReview>
-  readonly emptyAcceptanceMarker?: boolean
-  readonly acceptedOrdinaryCommitOid?: string
   readonly valueActorIds?: ReadonlyArray<string>
 }
 
@@ -160,7 +167,7 @@ export interface ClosedPull {
   readonly headRefOid: string
   readonly commits: ReadonlyArray<Commit> | null
   readonly reviews: ReadonlyArray<Review>
-  readonly assessment: Assessment | null
+  readonly assessment: ClosedAssessment | null
   readonly reviewValues: ReadonlyArray<ReviewValue>
   readonly externalPrize: boolean
 }
@@ -223,10 +230,16 @@ export interface Activity {
 
 export type ScoringMode = "rolling" | "historical"
 
+export interface AcceptedTextAttribution {
+  readonly head: string
+  readonly byCommit: ReadonlyMap<string, { readonly additions: number; readonly deletions: number }>
+}
+
 export interface ImplementationHistory {
   readonly mode: ScoringMode
   readonly valueInput: boolean
   readonly acceptedImplementationDigests: ReadonlyMap<string, string>
+  readonly acceptedTextAttribution?: ReadonlyMap<string, AcceptedTextAttribution | null>
   readonly previousImplementationDigests: ReadonlySet<string>
   readonly previousAcceptedOrdinaryOwners: ReadonlyMap<string, string>
   readonly unresolvedImplementationSources: ReadonlySet<string>
@@ -337,6 +350,27 @@ export interface ReviewExclusion {
   readonly reviewer?: Actor
 }
 
+export interface OmittedReviewCredit {
+  readonly id: string
+  readonly reviewId: string
+  readonly pullRequestId: string
+  readonly pullRequestNumber: number
+  readonly repository: string
+  readonly reviewer: Actor
+  readonly scoreThirds: number
+  readonly submittedAt: string
+  readonly acceptedAt?: string
+  readonly url: string
+  readonly scoreDecisionSourceId: string
+  readonly scoreDecisionAt?: string
+  readonly reason: string
+}
+
+export interface JointUnitPublication {
+  readonly coveredPullRequestIds: ReadonlySet<string>
+  readonly complete: boolean
+}
+
 export type HoldReason = "attribution-hold" | "synchronization-only" | "incomplete-lines" | "attribution-conflict" | "unbalanced-allocation" | "unverified-group"
 
 export interface HeldSource {
@@ -379,6 +413,9 @@ export interface Scoring {
   readonly leaders: ReadonlyArray<LeaderEntry>
   readonly ledger: ReadonlyArray<ScoreEvent>
   readonly reviewExclusions: ReadonlyArray<ReviewExclusion>
+  readonly omittedReviewCredits: ReadonlyArray<OmittedReviewCredit>
+  readonly jointUnitPublication: ReadonlyMap<string, ReadonlyArray<JointUnitPublication>>
+  readonly implementationAllocations: ReadonlyMap<string, ImplementationAllocation>
   readonly held: ReadonlyArray<HeldSource>
   readonly implementationHeld: ReadonlySet<string>
   readonly standaloneReview: ReadonlySet<string>
@@ -455,6 +492,7 @@ export function implementationHistory(facts: ScoringFacts): ImplementationHistor
     mode: facts.mode ?? "rolling",
     valueInput: facts.valueInput ?? false,
     acceptedImplementationDigests: facts.acceptedImplementationDigests ?? new Map(),
+    ...(facts.acceptedTextAttribution === undefined ? {} : { acceptedTextAttribution: facts.acceptedTextAttribution }),
     previousImplementationDigests: facts.previousImplementationDigests ?? new Set(),
     previousAcceptedOrdinaryOwners: facts.previousAcceptedOrdinaryOwners ?? new Map(),
     unresolvedImplementationSources: facts.unresolvedImplementationSources ?? new Set(),

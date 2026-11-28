@@ -14,6 +14,11 @@ export const standingMergedCacheMs = 24 * 60 * 60 * 1000;
 
 const dayMs = 24 * 60 * 60 * 1000;
 const hourMs = 60 * 60 * 1000;
+const maxDateMs = 8_640_000_000_000_000;
+
+function isValidDateMs(ms: number): boolean {
+  return Number.isFinite(ms) && Math.abs(ms) <= maxDateMs;
+}
 
 export type StandingCoverState = "watch" | "pending" | "clear" | "strike";
 export type StandingDepositOutcome = "kept_due" | "refund_due";
@@ -49,11 +54,14 @@ export interface StandingPullSnapshot {
   readonly labels?: ReadonlyArray<{ readonly name: string }>;
 }
 
+export type UnreadableCoverTime = "window_start" | "strike_seen_at";
+
 export interface CoverReadingResult {
   readonly state: StandingCoverState;
   readonly prOpen: 0 | 1;
   readonly strikeSeenAt: string | null;
   readonly nextCheckAt: string | null;
+  readonly unreadableTime: UnreadableCoverTime | null;
 }
 
 function recordOf(value: unknown): Readonly<Record<string, unknown>> | undefined {
@@ -121,19 +129,46 @@ export function standingDepositDue(
 }
 
 /** @throws {never} */
+export function coverMarkTimeNeeded(
+  cover: { readonly window_start: string; readonly state: StandingCoverState },
+  pull: StandingPullSnapshot,
+  nowMillis: number,
+): boolean {
+  const windowEnds = Date.parse(cover.window_start) + standingDepositStrikeWindowDays * dayMs;
+  const closedAt = Date.parse(pull.closed_at ?? "");
+  return cover.state === "watch" && pull.merged !== true && pull.state !== "open" && isValidDateMs(windowEnds) &&
+    closedAt <= windowEnds && nowMillis > windowEnds && (pull.labels ?? []).some((label) => label.name === keepFeeLabel);
+}
+
+/** @throws {never} */
 export function coverReading(
   cover: { readonly window_start: string; readonly state: StandingCoverState; readonly strike_seen_at: string | null },
   pull: StandingPullSnapshot,
   nowMillis: number,
+  keepMarkedAt: number | null = null,
 ): CoverReadingResult {
+  if (keepMarkedAt !== null && coverMarkTimeNeeded(cover, pull, nowMillis)) {
+    if (keepMarkedAt <= 0) {
+      return { state: cover.state, prOpen: 0, strikeSeenAt: null, nextCheckAt: new Date(nowMillis + dayMs).toISOString(), unreadableTime: null };
+    }
+    if (keepMarkedAt * 1000 > Date.parse(cover.window_start) + standingDepositStrikeWindowDays * dayMs) {
+      return coverReading(cover, { ...pull, labels: [] }, nowMillis);
+    }
+  }
   const merged = pull.merged === true;
   const open = pull.state === "open" && !merged;
   const closed = !open && !merged;
   const keepMarked = (pull.labels ?? []).some((label) => label.name === keepFeeLabel);
-  const windowEnds = Date.parse(cover.window_start) + standingDepositStrikeWindowDays * dayMs;
+  const windowStart = Date.parse(cover.window_start);
+  const windowEnds = windowStart + standingDepositStrikeWindowDays * dayMs;
+  const validWindow = isValidDateMs(windowStart) && isValidDateMs(windowEnds);
   const closedAt = Date.parse(pull.closed_at ?? "");
-  const marked = closed && keepMarked && Number.isFinite(closedAt) && Number.isFinite(windowEnds) && closedAt <= windowEnds;
-  const strikeSeenAt = marked ? (cover.strike_seen_at ?? new Date(nowMillis).toISOString()) : null;
+  const marked = closed && keepMarked && Number.isFinite(closedAt) && validWindow && closedAt <= windowEnds;
+  const graceMs = standingDepositStrikeGraceHours * hourMs;
+  const storedStrikeMs = cover.strike_seen_at === null ? Number.NaN : Date.parse(cover.strike_seen_at);
+  const validStoredStrike = isValidDateMs(storedStrikeMs) && isValidDateMs(storedStrikeMs + graceMs);
+  const strikeSeenAt = marked ? (validStoredStrike ? cover.strike_seen_at : new Date(nowMillis).toISOString()) : null;
+  const strikeSeenMs = marked ? (validStoredStrike ? storedStrikeMs : nowMillis) : Number.NaN;
   const prOpen: 0 | 1 = open ? 1 : 0;
   if (cover.state === "clear") {
     return {
@@ -141,8 +176,16 @@ export function coverReading(
       prOpen,
       strikeSeenAt: cover.strike_seen_at,
       nextCheckAt: open ? new Date(nowMillis + dayMs).toISOString() : null,
+      unreadableTime: null,
     };
   }
+  const unreadableTime: UnreadableCoverTime | null = merged
+    ? null
+    : !validWindow
+      ? "window_start"
+      : marked && cover.strike_seen_at !== null && !validStoredStrike
+        ? "strike_seen_at"
+        : null;
   const state = standingCoverState(
     {
       windowStart: cover.window_start,
@@ -156,13 +199,17 @@ export function coverReading(
   );
   let nextCheckAt: string | null = null;
   if (state === "pending" && strikeSeenAt !== null) {
-    nextCheckAt = new Date(Date.parse(strikeSeenAt) + standingDepositStrikeGraceHours * hourMs).toISOString();
+    nextCheckAt = new Date(strikeSeenMs + graceMs).toISOString();
   } else if (state === "watch") {
-    nextCheckAt = new Date(Math.max(nowMillis + 60_000, Math.min(nowMillis + dayMs, windowEnds + 60_000))).toISOString();
+    nextCheckAt = new Date(
+      validWindow
+        ? Math.max(nowMillis + 60_000, Math.min(nowMillis + dayMs, windowEnds + 60_000))
+        : nowMillis + dayMs,
+    ).toISOString();
   } else if (state === "clear" && open) {
     nextCheckAt = new Date(nowMillis + dayMs).toISOString();
   }
-  return { state, prOpen, strikeSeenAt, nextCheckAt };
+  return { state, prOpen, strikeSeenAt, nextCheckAt, unreadableTime };
 }
 
 /** @throws {never} */

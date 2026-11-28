@@ -1,7 +1,18 @@
 // spec/frontend/composition.md, "Sign-in keeps only a safe same-origin return destination"
 import type { ParsedNext } from "../../gen/frontend__composition.ts";
 
-const loginPathname = "/login";
+const loginSegment = "login";
+
+/** @throws {never} */
+export function isLoginPathname(pathname: string): boolean {
+  const [first, second] = pathname.split("/").filter(Boolean);
+  if (first === undefined || second !== undefined) return false;
+  try {
+    return decodeURIComponent(first) === loginSegment;
+  } catch {
+    return false;
+  }
+}
 
 const foreign: ParsedNext = { tag: "ForeignOrMalformed" };
 
@@ -20,7 +31,7 @@ export function parseNext(search: string, origin: string): ParsedNext {
     const destination = `${url.pathname}${url.search}${url.hash}`;
     const resolved = new URL(destination, origin);
     if (url.origin !== origin || resolved.origin !== origin) return foreign;
-    if (url.pathname === loginPathname || resolved.pathname === loginPathname) return foreign;
+    if (isLoginPathname(url.pathname) || isLoginPathname(resolved.pathname)) return foreign;
     if (unsafe(destination)) return foreign;
     return { tag: "SameOriginPath", path: destination };
   } catch {

@@ -4,7 +4,7 @@ PRD sections 11 and 12 and CLAUDE.md "Deployment" require reviewed
 development changes, trusted quality checks, source equivalence and
 independent deployed-byte verification. Each machine owns one release run
 for one environment. Production publishes `main` through the main-only
-`slop-production` GitHub environment. Staging publishes `development` with
+`slop-production` GitHub environment. Staging publishes `develop` with
 independent identity, storage and secrets. The pinned source is
 `.github/workflows/deploy.yml`, `scripts/check-staging-order.mjs`,
 `scripts/restore-leaderboard-discussions.py` and the legacy `release/*`
@@ -82,7 +82,7 @@ pure val selfRun = 1
 pure def liveHead(r: Release): int = r.lock.head
 pure def lockHeld(r: Release): bool = r.configured and r.lock.holder == ReleaseWorkflow and r.lock.holderRun == selfRun
 pure def headAhead(r: Release): bool = not(r.configured) or r.lock.lineage.includes(r.source)
-pure def requiredBranch(environment: Environment): str = if (environment == Production) "main" else "development"
+pure def requiredBranch(environment: Environment): str = if (environment == Production) "main" else "develop"
 pure def requiredGithubEnvironment(environment: Environment): str = if (environment == Production) "slop-production" else "slop-staging"
 pure def admissibleRef(environment: Environment, ref: RunRef): bool =
   (ref.kind == BranchPush or ref.kind == WorkflowDispatch) and ref.repository == canonicalRepository
@@ -143,13 +143,18 @@ whose commit is an ancestor of this release's, whose exact attempt has
 exactly one successful "Prepare checked browser bundle" job with exactly one
 successful "Generate live contribution data" step, and whose one unexpired
 `slop-source-<head sha>` artifact, at most 2 GiB and at most six days old,
-matches its GitHub sha256 digest. Only its ledger and profiles are taken,
-with their own generation time; the [retained-data age
+matches its GitHub sha256 digest. Its ledger and profiles retain their
+generation time. The [retained-data age
 check](../points/retainedFreshness.md) still refuses data older than
 production serves. The extraction bounds (`data/leaderboard.json` at most
 25 MiB, at most eight `data/leaderboard/<sha256>.part` of at most 8 MiB each,
 `data/profiles.json` at most 8 MiB, each a regular non-empty file named once)
-are the shell's.
+are the shell's. A successful fresh collector can preserve the raw leaderboard
+SHA-256 as one optional 65-byte regular artifact entry,
+`data/leaderboard-fresh.sha256`, for this recovery path. The builder checks
+that digest against the exact reconstructed leaderboard before using any
+first-time [out-of-window review credits](../points/journal.md). Only a
+verified fresh producer receipt establishes that authority after restore.
 
 ```quint
 pure def canCollectData(r: Release, environment: Environment, registryDigest: int, githubDigest: int, recordedAt: int): bool =
@@ -309,7 +314,7 @@ pure def canRivalTakeLock(r: Release, rival: int): bool = r.lock.holder == NoWor
 pure def rivalTakeLock(r: Release, rival: int): Release =
   { ...r, lock: { ...r.lock, holder: ReleaseWorkflow, holderRun: rival, waiting: r.lock.waiting.select(w => w != rival) } }
 pure def alwaysOneLockHolder(r: Release): bool =
-  ((r.lock.holder == ReleaseWorkflow) iff (r.lock.holderRun > 0)) and r.lock.holderRun < r.lock.nextRival
+  ((r.lock.holder == ReleaseWorkflow) iff (r.lock.holderRun > 0)) and r.lock.holderRun < r.lock.nextRival and r.lock.nextRival > selfRun
     and (r.lock.holder != NoWorkflow and r.lock.holder != ReleaseWorkflow implies lockWorkflow(r.environment, r.lock.holder))
     and r.lock.waiting.every(w => w > selfRun and w < r.lock.nextRival and w != r.lock.holderRun)
     and r.lock.otherHolds >= 0 and r.lock.rivalsPublished >= 0
@@ -335,12 +340,13 @@ superseded no-op: "Partial publication: Worker/services from <sha> were
 published, but main changed to <head>. Pages was not published". Between the
 first service and that check production does not stop for a moved head.
 Staging may publish a checked
-ancestor of a newer `development` tip, but refuses when any release attempt
+ancestor of a newer `develop` tip, but refuses when any release attempt
 recorded in staging's deployment history is not an ancestor of, or equal to,
 its source: a newer attempted revision owns publication, and a failed
 attempt counts because it may already have changed a Worker or the database.
 Deployment records created by the vetting controller and the
-qualification workflows are not release attempts and are ignored. A head
+qualification workflows, along with retired pre-cutover `development` and
+`staging` records, are not release attempts and are ignored. A head
 whose lineage no longer contains the tested source fails closed. So a
 staging deployment never moves to a revision that is not a descendant of the
 one deployed before it.
@@ -482,7 +488,8 @@ pure def alwaysSkippedServicesDisabled(r: Release): bool = r.services.every(s =>
 pure def alwaysFeeConverterBoundToSource(r: Release): bool =
   (serviceAt(r, FeeConverter).phase == ServiceBound implies r.fee.published and r.fee.source == r.source)
     and (r.fee.published implies r.fee.source <= r.source)
-    and F::alwaysPublishedPassedPreflight(r.fee) and F::alwaysStagingNeverSigns(r.fee)
+    and F::alwaysPublishedPassedPreflight(r.fee) and F::alwaysStagingNeverSigns(r.fee) and F::alwaysUnpublishedInert(r.fee)
+    and (not(r.configured) implies not(r.fee.published) and r.fee.environment == F::Production)
     and (r.configured implies (r.fee.environment == F::Staging iff r.environment == Staging))
 pure def alwaysEnvironmentServices(r: Release): bool =
   (r.environment == Staging implies serviceAt(r, Slopbot).phase == ServiceSkipped and serviceAt(r, Referral).phase == ServiceSkipped)
@@ -502,13 +509,22 @@ named `slop-submission-fee`, has no `workers.dev` address, no preview URLs
 and no routes, exactly the two crons `*/5 * * * *` (deposits) and
 `7 * * * *` (rates), and one D1 binding `SUBMISSION_FEE_DB` to the
 production `slop-private` database; no resolver key or keyed endpoint name
-may appear among its plain variables. Its settings must parse completely
+(EVM or Solana, including `RPC_URL_SUBMISSION_FEE_SOLANA` and
+`SUBMISSION_FEE_SOLANA_RESOLVER_SEED`) may appear among its plain variables.
+Its settings must parse completely
 (as `dry_run` when the mode is `off`, which reads no chain and loads no key),
 and its mode must be `off` or the mode they parse to; anything else, which
-`FeeUnknown` stands for, is refused. Live mode also needs a contract address and a start block for every
+`FeeUnknown` stands for, is refused. When the reviewed Slopbot configuration is
+checked beside it, Slopbot's `SUBMISSION_FEE_MODE === "live"` must match the
+published submission-fee terms' `switchedOn` flag. The Solana ledger has its own
+switch (`SUBMISSION_FEE_SOLANA_MODE`): `live` must match the published Solana
+switch, and any Solana mode other than `off` requires valid lamport limits, the
+published Solana program ID and start slot, and `RPC_URL_SUBMISSION_FEE_SOLANA`
+(plus `SUBMISSION_FEE_SOLANA_RESOLVER_SEED` in `live` mode). Live mode also
+needs a contract address and a start block for every
 network of the published terms, and a Worker secret inventory, read by name
-only, that holds `SUBMISSION_FEE_RESOLVER_KEY` and nothing beyond it and the
-two optional keyed endpoints. `dry_run` and `off` need neither key nor
+only, that holds `SUBMISSION_FEE_RESOLVER_KEY` and nothing beyond it, the
+two optional keyed EVM endpoints and the two optional Solana secrets. `dry_run` and `off` need neither key nor
 contracts. Binding the optional endpoints from `PAYMENT_RPC_URLS` before the
 deploy, the tagged deploy and the active-tag readback are the shell's, as for
 every service; a refusal fails the service and leaves the release partially
@@ -649,9 +665,9 @@ These sets bound simulation only.
 ```quint
 pure val goodRef: RunRef = { kind: BranchPush, branch: "main", repository: canonicalRepository, githubEnvironment: "slop-production" }
 pure val refValues = Set(goodRef, { ...goodRef, kind: WorkflowDispatch },
-  { kind: BranchPush, branch: "development", repository: canonicalRepository, githubEnvironment: "slop-staging" },
-  { kind: WorkflowDispatch, branch: "development", repository: canonicalRepository, githubEnvironment: "slop-staging" },
-  { ...goodRef, kind: PullRequestRef }, { ...goodRef, kind: TagRef }, { ...goodRef, branch: "develop" },
+  { kind: BranchPush, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" },
+  { kind: WorkflowDispatch, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" },
+  { ...goodRef, kind: PullRequestRef }, { ...goodRef, kind: TagRef }, { ...goodRef, branch: "staging" },
   { ...goodRef, repository: "fork/slopdotcash" })
 pure val environmentValues = Set(Production, Staging)
 pure val byValues = Set(TrustedWorkflow, HealthJob, Owner)
@@ -695,7 +711,7 @@ pure val matchesLiveValues = Set(true, false)
 pure val trustedAttempt: CheckpointAttempt = { runId: 41, branch: "main", event: WorkflowDispatch,
   workflow: ".github/workflows/deploy.yml", completed: true, ageHours: 47, responses: 1 }
 pure val attemptValues = Set(trustedAttempt, { ...trustedAttempt, responses: 0 }, { ...trustedAttempt, ageHours: 49 },
-  { ...trustedAttempt, branch: "development" }, { ...trustedAttempt, event: PullRequestRef }, { ...trustedAttempt, completed: false })
+  { ...trustedAttempt, branch: "develop" }, { ...trustedAttempt, event: PullRequestRef }, { ...trustedAttempt, completed: false })
 pure val servedValues = Set({ deployment: 1, digest: 7, environment: Production, dnsTlsHeaders: true },
   { deployment: 1, digest: 7, environment: Staging, dnsTlsHeaders: true },
   { deployment: 1, digest: 8, environment: Production, dnsTlsHeaders: true })
@@ -705,23 +721,252 @@ pure val gatesValues = Set(Set(Types, Unit, Isolation, Identity, ModelInventory,
   Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, BrowserSmoke), Set(Types, Unit))
 pure val skipProofsValues = Set(true, false)
 pure val skipBrowserTestsValues = Set(true, false)
-pure val weight_setVariable = 3
-pure val weight_rivalStart = 3
-pure val weight_rivalTakeLock = 4
-pure val weight_rivalFinish = 4
-pure val weight_workflowTakeLock = 3
-pure val weight_workflowFinish = 4
-pure val weight_configure = 10
-pure val weight_build = 10
-pure val weight_collectData = 10
-pure val weight_resumeDiscussions = 4
-pure val weight_revalidate = 6
-pure val weight_recordGates = 12
-pure val weight_check = 15
-pure val weight_acquireLock = 15
-pure val weight_beginPublication = 15
-pure val weight_publishService = 30
-pure val weight_publishSite = 15
-pure val weight_reconcilePublication = 15
-pure val weight_verifyServed = 15
+pure val weight_configure = 2
+pure val weight_build = 2
+pure val weight_collectData = 2
+pure val weight_recordGates = 2
+pure val weight_check = 2
+pure val weight_acquireLock = 2
+pure val weight_beginPublication = 2
+pure val weight_publishService = 3
+pure val weight_publishSite = 2
+pure val weight_reconcilePublication = 2
+pure val weight_verifyServed = 2
+pure val eval_witness_sometimesUnanchoredRefused = ("configure", Production, goodRef, false, TrustedWorkflow)
+pure val eval_witness_sometimesRestoredCollectionPublished = (
+  ("configure", Production, { ...goodRef, kind: WorkflowDispatch }, true, TrustedWorkflow),
+  ("restoreCollection", goodProducer, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow))
+pure val eval_witness_sometimesResumedPublished = (
+  ("configure", Production, { ...goodRef, kind: WorkflowDispatch }, true, TrustedWorkflow),
+  ("resumeDiscussions", trustedAttempt, TrustedWorkflow),
+  ("revalidate", true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow))
+pure val eval_witness_sometimesVerified = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow),
+  ("reconcilePublication", { environment: Production, sinceAttempt: 1, entries: List({ deployment: 1, digest: 7 }) }, TrustedWorkflow),
+  ("verifyServed", { deployment: 1, digest: 7, environment: Production, dnsTlsHeaders: true }, TrustedWorkflow))
+pure val eval_witness_sometimesFeeConverterSkipped = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow),
+  ("reconcilePublication", { environment: Production, sinceAttempt: 1, entries: List({ deployment: 1, digest: 7 }) }, TrustedWorkflow),
+  ("verifyServed", { deployment: 1, digest: 7, environment: Production, dnsTlsHeaders: true }, TrustedWorkflow))
+pure val eval_witness_sometimesVerifiedAfterAdvance = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow),
+  ("reconcilePublication", { environment: Production, sinceAttempt: 1, entries: List({ deployment: 1, digest: 7 }) }, TrustedWorkflow),
+  ("advanceBranch", TrustedWorkflow),
+  ("verifyServed", { deployment: 1, digest: 7, environment: Production, dnsTlsHeaders: true }, TrustedWorkflow))
+pure val eval_witness_sometimesPartialAfterMovedHead = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("advanceBranch", TrustedWorkflow),
+  ("failMovedHead", TrustedWorkflow))
+pure val eval_witness_sometimesRecoveredUnpublished = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow),
+  ("proveUnpublished", { environment: Production, sinceAttempt: 1, entries: List() }, TrustedWorkflow))
+pure val eval_witness_sometimesStaging = (
+  ("configure", Staging, { kind: BranchPush, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" }, true, TrustedWorkflow),
+  ("collectData", Staging, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", FeeConverter, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", RepositoryAccess, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow),
+  ("reconcilePublication", { environment: Staging, sinceAttempt: 1, entries: List({ deployment: 1, digest: 7 }) }, TrustedWorkflow),
+  ("verifyServed", { deployment: 1, digest: 7, environment: Staging, dnsTlsHeaders: true }, TrustedWorkflow))
+pure val eval_witness_sometimesStagingAncestorPublished = (
+  ("configure", Staging, { kind: BranchPush, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" }, true, TrustedWorkflow),
+  ("collectData", Staging, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("advanceBranch", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", FeeConverter, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", RepositoryAccess, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow))
+pure val eval_witness_sometimesRevalidatedReuse = (
+  ("configure", Production, { ...goodRef, kind: WorkflowDispatch }, true, TrustedWorkflow),
+  ("resumeDiscussions", trustedAttempt, TrustedWorkflow),
+  ("revalidate", true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow))
+pure val eval_witness_sometimesSubmissionFeeBound = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow))
+pure val eval_witness_sometimesStagingDryRunBound = (
+  ("configure", Staging, { kind: BranchPush, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" }, true, TrustedWorkflow),
+  ("collectData", Staging, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", FeeConverter, { ...F::liveAll, converterMode: F::DryRun, buybackMode: F::Off, keys: List() }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow))
+pure val eval_witness_sometimesStagingRollbackRefused = (
+  ("configure", Staging, { kind: BranchPush, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" }, true, TrustedWorkflow),
+  ("collectData", Staging, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("advanceBranch", TrustedWorkflow),
+  ("rivalStart", TrustedWorkflow),
+  ("rivalTakeLock", 2, TrustedWorkflow),
+  ("rivalFinish", 2, TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("supersede", TrustedWorkflow))
+pure val eval_witness_sometimesUncertain = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("publishService", PaymentAttesters, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", IdentityWorker, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", VettingSandbox, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", Referral, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishService", SubmissionFee, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, reviewedSubmissionFee, TrustedWorkflow),
+  ("publishSite", TrustedWorkflow))
+pure val eval_witness_sometimesPartial = (
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow),
+  ("failService", PaymentAttesters, TrustedWorkflow))
+pure val eval_witness_sometimesFeeConverterBound = (
+  ("setVariable", FeeConverter, true, Owner),
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 1 }, activeVersions: List({ versionId: 1, rotationLineage: 1 }) }, TrustedWorkflow),
+  ("publishService", FeeConverter, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 1 }, activeVersions: List({ versionId: 1, rotationLineage: 1 }) }, reviewedSubmissionFee, TrustedWorkflow))
+pure val eval_witness_sometimesFeeRotationInherited = (
+  ("setVariable", FeeConverter, true, Owner),
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 1 }, activeVersions: List({ versionId: 1, rotationLineage: 1 }) }, TrustedWorkflow),
+  ("publishService", FeeConverter, { ...F::liveAll, buybackMode: F::Off }, 1, { latestUpload: { versionId: 1, rotationLineage: 1 }, activeVersions: List({ versionId: 1, rotationLineage: 1 }) }, reviewedSubmissionFee, TrustedWorkflow))
+pure val eval_witness_sometimesInheritanceRefused = (
+  ("setVariable", FeeConverter, true, Owner),
+  ("configure", Production, goodRef, true, TrustedWorkflow),
+  ("collectData", Production, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("refuseInheritance", { latestUpload: { versionId: 2, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 1 }) }, TrustedWorkflow))
+pure val eval_witness_sometimesNonReleaseRecordIgnored = (
+  ("configure", Staging, { kind: BranchPush, branch: "develop", repository: canonicalRepository, githubEnvironment: "slop-staging" }, true, TrustedWorkflow),
+  ("collectData", Staging, 1, 1, 1, TrustedWorkflow),
+  ("build", 7, TrustedWorkflow),
+  ("recordGates", Set(Types, Unit, Isolation, Identity, ModelInventory, ProofInventory, Models, Proofs, Browser), 1, 7, TrustedWorkflow),
+  ("check", TrustedWorkflow),
+  ("recordNonReleaseDeployment", TrustedWorkflow),
+  ("acquireLock", TrustedWorkflow),
+  ("beginPublication", { latestUpload: { versionId: 1, rotationLineage: 0 }, activeVersions: List({ versionId: 1, rotationLineage: 0 }) }, TrustedWorkflow))
 ```

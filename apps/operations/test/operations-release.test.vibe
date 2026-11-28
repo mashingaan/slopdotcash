@@ -7,6 +7,8 @@ module stagedGitHub {
 
   export interface StagedRecord {
     readonly sha: string
+    readonly ref?: string
+    readonly createdAt?: string
     readonly workflow?: string
     readonly productionEnvironment?: boolean
   }
@@ -20,7 +22,13 @@ module stagedGitHub {
   export function stagedHistory(fake: GitHubFake, repository: string, records: ReadonlyArray<StagedRecord>): void {
     fake.world.repo(repository).deployments.splice(0)
     for (const record of records) {
-      const deployment = fake.world.addDeployment(repository, { sha: record.sha, ref: "development", environment: "slop-staging", productionEnvironment: record.productionEnvironment ?? false })
+      const deployment = fake.world.addDeployment(repository, {
+        sha: record.sha,
+        ref: record.ref ?? "develop",
+        environment: "slop-staging",
+        productionEnvironment: record.productionEnvironment ?? false,
+        ...(record.createdAt === undefined ? {} : { createdAt: record.createdAt }),
+      })
       if (record.workflow === undefined) continue
       const run = fake.world.addWorkflowRun(repository, { headSha: record.sha, path: record.workflow })
       fake.world.addDeploymentStatus(repository, deployment.id, { state: "success", logUrl: `https://github.com/${repository}/actions/runs/${run.id}/job/1` })
@@ -28,11 +36,12 @@ module stagedGitHub {
   }
 
   /** @throws {never} */
-  export function refuseNext(fake: GitHubFake, repository: string, match: string, status: number, headers: Readonly<Record<string, string>>, meanwhile: Meanwhile = {}): void {
+  export function refuseNext(fake: GitHubFake, repository: string, match: string, status: number, headers: Readonly<Record<string, string>> | (() => Readonly<Record<string, string>>), meanwhile: Meanwhile = {}): void {
     fake.alterNext(match, () => {
       if (meanwhile.history !== undefined) stagedHistory(fake, repository, meanwhile.history)
       if (meanwhile.branch !== undefined) execFileSync("git", ["-C", meanwhile.branch.origin, "branch", "-f", meanwhile.branch.name, meanwhile.branch.sha])
-      return new Response(JSON.stringify({ message: "API rate limit exceeded for user synthetic" }), { status, headers: { "content-type": "application/json", ...headers } })
+      const responseHeaders = typeof headers === "function" ? headers() : headers
+      return new Response(JSON.stringify({ message: "API rate limit exceeded for user synthetic" }), { status, headers: { "content-type": "application/json", ...responseHeaders } })
     })
   }
 
@@ -78,6 +87,25 @@ module stagedGitHub {
   /** @throws {never} */
   export function hangNext(fake: GitHubFake, match: string): void {
     fake.alterNext(match, () => new Promise<Response>(() => undefined))
+  }
+
+  /** @throws {never} */
+  export function recordFetch(
+    answers: ReadonlyMap<string, () => { readonly status?: number; readonly body: unknown }>,
+    mode: "offline" | "hang" = "offline",
+  ): { readonly fetchImpl: typeof globalThis.fetch; readonly seen: string[] } {
+    const seen: string[] = []
+    const fetchImpl: typeof globalThis.fetch = (input) => {
+      const url = input instanceof Request ? input.url : String(input)
+      seen.push(url)
+      const answer = answers.get(url)
+      if (answer !== undefined) {
+        const { status = 200, body } = answer()
+        return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }))
+      }
+      return mode === "hang" ? new Promise<Response>(() => undefined) : Promise.reject(new Error("offline"))
+    }
+    return { fetchImpl, seen }
   }
 }
 module actionsSimulation {
@@ -280,7 +308,7 @@ module actionsSimulation {
 }
 module workflowShape {
   import { spawnSync } from "node:child_process"
-  import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+  import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
   import { tmpdir } from "node:os"
   import { join } from "node:path"
   import { parse } from "yaml"
@@ -301,6 +329,7 @@ module workflowShape {
   export interface Run {
     readonly ref?: string
     readonly event?: string
+    readonly schedule?: string
     readonly inputs?: Readonly<Record<string, unknown>>
     readonly collectorRunner?: string
     readonly hosted?: boolean
@@ -335,9 +364,10 @@ module workflowShape {
     return {
       github: {
         ref: `refs/heads/${run.ref ?? "main"}`,
+        sha: "a".repeat(40),
         event_name: run.event ?? "push",
         run_attempt: 2,
-        event: { repository: { id: 100 }, workflow_run: { head_repository: {}, ...run.workflowRun } },
+        event: { repository: { id: 100 }, schedule: run.schedule ?? "", workflow_run: { head_repository: {}, ...run.workflowRun } },
       },
       inputs: run.inputs ?? {},
       vars: { SLOP_COLLECTOR_RUNNER: run.collectorRunner ?? "", COLLECTOR_APP_CLIENT_ID: "collector" },
@@ -363,7 +393,7 @@ module workflowShape {
 
   /** @throws {Error} */
   function bash(script: string, env: Readonly<Record<string, string>>, cwd: string): Ran {
-    const ran = spawnSync("bash", ["-euc", script], { cwd, env: { PATH: process.env.PATH ?? "", ...env }, encoding: "utf8" })
+    const ran = spawnSync("bash", ["--noprofile", "--norc", "-euc", script], { cwd, env: { PATH: process.env.PATH ?? "", ...env }, encoding: "utf8" })
     if (ran.error !== undefined) throw ran.error
     if (ran.stderr !== "") throw new Error(ran.stderr)
     return { code: ran.status, lines: ran.stdout.split("\n").filter((line) => line !== "" && !line.startsWith("::")).map((line) => line.trimEnd()) }
@@ -403,15 +433,18 @@ mkdir -p "$BUNDLE/github"
 `
 
   /** @throws {Error} */
-  function deadline(prepare: Job, scenario: DeadlineScenario): Ran {
+  function deadline(prepare: Job, scenario: DeadlineScenario) {
     const context = contextOf({ ref: scenario.ref, collectorRunner: scenario.hosted ? "" : "slop-collector", hosted: scenario.hosted })
     const reserve = stepOf(prepare, "Reserve checked bundle time for hosted main collection")
     const collect = stepOf(prepare, "Generate live contribution data")
     const reserved = runs(reserve.if, context) ? `${reserve.run ?? ""}\nsource "$GITHUB_ENV"` : ""
     const script = [collectionStubs, reserved, "clock=$((clock + SETUP_TIME))", collect.run ?? ""].join("\n")
     const directory = mkdtempSync(join(tmpdir(), "slop-collection-deadline-"))
+    const output = join(directory, "github-output")
+    writeFileSync(output, "")
     const ran = bash(script, {
       GITHUB_ENV: join(directory, "github-env"),
+      GITHUB_OUTPUT: output,
       GITHUB_REF: `refs/heads/${scenario.ref}`,
       RUNNER_TEMP: directory,
       BUNDLE: join(directory, "bundle"),
@@ -422,14 +455,17 @@ mkdir -p "$BUNDLE/github"
       SETUP_TIME: String(scenario.setupTime),
       FIRST_RUN_TIME: String(scenario.firstRunTime),
     }, directory)
+    const freshDigest = readFileSync(output, "utf8").trim()
     rmSync(directory, { recursive: true, force: true })
-    return ran
+    return { ...ran, freshDigest }
   }
 
   /** @throws {Error} */
   export function collectionWorkflows() {
     const deploy = workflowFile("deploy.yml")
     const daily = workflowFile("daily-collection.yml")
+    const scheduledFile = workflowFile("scheduled.yml")
+    const monthlyFile = workflowFile("monthly-rewards.yml")
     const prepare = jobOf(deploy, "prepare")
     const restoreMemo = jobOf(deploy, "restore_memo")
     const reserve = stepOf(prepare, "Reserve checked bundle time for hosted main collection")
@@ -447,11 +483,29 @@ mkdir -p "$BUNDLE/github"
     const start = jobOf(daily, "start")
     const followUp = jobOf(daily, "follow-up")
     const followUpStep = stepOf(followUp, "Publish a superseded collection or resume a failed one")
+    const productionWatch = jobOf(scheduledFile, "production-watch")
+    const intakeWatch = jobOf(scheduledFile, "intake-watch")
+    const referralRoots = jobOf(scheduledFile, "referral-roots")
+    const monthlyDispatch = jobOf(monthlyFile, "dispatch")
+    const monthlyPropose = jobOf(monthlyFile, "propose")
+    const checkout = (job: Job, run: Run) => evaluated(String(job.steps[0]?.with?.ref ?? ""), contextOf(run))
     const dispatch = (run: Run) => {
       const context = contextOf(run)
       return { start: runs(start.if, context), followUp: runs(followUp.if, context) }
     }
-    const completedRelease: Run = { event: "workflow_run", workflowRun: { id: 900, head_branch: "main", head_repository: { id: 100 }, event: "push" } }
+    const watch = (run: Run) => {
+      const context = contextOf(run)
+      return { production: runs(productionWatch.if, context), intake: runs(intakeWatch.if, context), referral: runs(referralRoots.if, context) }
+    }
+    const monthly = (run: Run) => {
+      const context = contextOf(run)
+      return { dispatch: runs(monthlyDispatch.if, context), propose: runs(monthlyPropose.if, context) }
+    }
+    const completedRelease: Run = { ref: "develop", event: "workflow_run", workflowRun: { id: 900, head_branch: "main", head_repository: { id: 100 }, event: "push" } }
+    const scheduled: Run = { ref: "develop", event: "schedule" }
+    const scheduledWatch17: Run = { ref: "develop", event: "schedule", schedule: "17 * * * *" }
+    const scheduledWatch47: Run = { ref: "develop", event: "schedule", schedule: "47 * * * *" }
+    const manualStart: Run = { event: "workflow_dispatch", inputs: { release_run_id: "" } }
     const manualFollowUp: Run = { event: "workflow_dispatch", inputs: { release_run_id: "900" } }
     const followUpCommand = (run: Run) => recorded(followUpStep, { RELEASE_RUN_ID: evaluated(followUpStep.env?.RELEASE_RUN_ID, contextOf(run)) })
     const deadlines: Readonly<Record<string, DeadlineScenario>> = {
@@ -460,7 +514,7 @@ mkdir -p "$BUNDLE/github"
       retryThatCannotFitFallsBack: { ref: "main", hosted: true, setupTime: 500, firstRunTime: 19140 },
       setupExhaustsBudget: { ref: "main", hosted: true, setupTime: 20820, firstRunTime: 0 },
       collectorRunnerWindow: { ref: "main", hosted: false, setupTime: 500, firstRunTime: 700 },
-      stagingUnwrapped: { ref: "development", hosted: false, setupTime: 500, firstRunTime: 700 },
+      stagingUnwrapped: { ref: "develop", hosted: false, setupTime: 500, firstRunTime: 700 },
     }
     return {
       prepareNeedsMemo: (prepare.needs ?? []).includes("restore_memo"),
@@ -469,19 +523,41 @@ mkdir -p "$BUNDLE/github"
         freshHosted: lane({ ref: "main", event: "push" }),
         retained: lane({ ref: "main", event: "workflow_dispatch", inputs: { use_published_data: true, parallel_collection: false }, collectorRunner: "slop-collector" }),
         parallel: lane({ ref: "main", event: "workflow_dispatch", inputs: { use_published_data: false, parallel_collection: true }, collectorRunner: "slop-collector" }),
-        staging: lane({ ref: "development", event: "push", collectorRunner: "slop-collector" }),
+        staging: lane({ ref: "develop", event: "push", collectorRunner: "slop-collector" }),
       },
       deadlines: Object.fromEntries(Object.entries(deadlines).map(([name, scenario]) => [name, deadline(prepare, scenario)])),
       daily: {
-        schedule: dispatch({ event: "schedule" }),
-        manualStart: dispatch({ event: "workflow_dispatch", inputs: { release_run_id: "" } }),
+        schedule: dispatch(scheduled),
+        scheduleOnMain: dispatch({ event: "schedule" }),
+        manualStart: dispatch(manualStart),
         manualFollowUp: dispatch(manualFollowUp),
         completedRelease: dispatch(completedRelease),
         forkRelease: dispatch({ event: "workflow_run", workflowRun: { id: 901, head_branch: "main", head_repository: { id: 7 }, event: "push" } }),
         pullRequestRelease: dispatch({ event: "workflow_run", workflowRun: { id: 902, head_branch: "main", head_repository: { id: 100 }, event: "pull_request" } }),
-        development: dispatch({ ref: "development", event: "workflow_dispatch", inputs: { release_run_id: "" } }),
+        manualOnDevelop: dispatch({ ref: "develop", event: "workflow_dispatch", inputs: { release_run_id: "" } }),
+        staging: dispatch({ ref: "staging", event: "workflow_dispatch", inputs: { release_run_id: "" } }),
+        checkouts: { schedule: checkout(start, scheduled), manualStart: checkout(start, manualStart), followUp: checkout(followUp, completedRelease), manualFollowUp: checkout(followUp, manualFollowUp) },
         startCommand: recorded(stepOf(start, "Dispatch a fresh collection unless one is running"), {}),
         followUpCommands: [followUpCommand(completedRelease), followUpCommand(manualFollowUp)],
+      },
+      scheduled: {
+        cron17OnDevelop: watch(scheduledWatch17),
+        cron47OnDevelop: watch(scheduledWatch47),
+        manualOnMain: watch({ ref: "main", event: "workflow_dispatch", inputs: { operation: "production-watch" } }),
+        manualOnDevelop: watch({ ref: "develop", event: "workflow_dispatch", inputs: { operation: "production-watch" } }),
+        checkouts: {
+          productionSchedule: checkout(productionWatch, scheduledWatch17),
+          intakeSchedule: checkout(intakeWatch, scheduledWatch47),
+          referralSchedule: checkout(referralRoots, scheduledWatch47),
+          productionManual: checkout(productionWatch, { ref: "main", event: "workflow_dispatch", inputs: { operation: "production-watch" } }),
+        },
+      },
+      monthly: {
+        scheduleOnDevelop: monthly(scheduled),
+        manualMain: monthly({ ref: "main", event: "workflow_dispatch" }),
+        manualDevelop: monthly({ ref: "develop", event: "workflow_dispatch" }),
+        manualStaging: monthly({ ref: "staging", event: "workflow_dispatch" }),
+        manualDevelopment: monthly({ ref: "development", event: "workflow_dispatch" }),
       },
     }
   }
@@ -495,9 +571,10 @@ mkdir -p "$BUNDLE/github"
     const packet = "a".repeat(64)
     const audit = { operation: "audit-assessments", audit_project: "slop", audit_source_sha256: "b".repeat(64), audit_baseline_sha256: "c".repeat(64) }
     const replay = { ...audit, operation: "replay-assessments" }
+    const catalogReplay = { ...replay, require_no_active_assessments: true }
     const publication = { reviewed_packet_sha256: packet }
     const dispatched = (inputs: Readonly<Record<string, unknown>>) => contextOf({ event: "workflow_dispatch", inputs: {
-      operation: "publish-reviewed", audit_project: "", audit_source_sha256: "", audit_baseline_sha256: "", stage_review_handoff: false, reviewed_packet_sha256: "", apply: false, ...inputs,
+      operation: "publish-reviewed", audit_project: "", audit_source_sha256: "", audit_baseline_sha256: "", stage_review_handoff: false, require_no_active_assessments: false, reviewed_packet_sha256: "", apply: false, ...inputs,
     } })
     const accepts = (inputs: Readonly<Record<string, unknown>>) => {
       const context = dispatched(inputs)
@@ -514,6 +591,10 @@ mkdir -p "$BUNDLE/github"
       validation: {
         audit: accepts(audit),
         replay: accepts(replay),
+        catalogReplay: accepts(catalogReplay),
+        catalogApplying: accepts({ ...catalogReplay, apply: true }),
+        catalogAudit: accepts({ ...audit, require_no_active_assessments: true }),
+        catalogPublication: accepts({ ...publication, require_no_active_assessments: true }),
         stagedReplay: accepts({ ...replay, stage_review_handoff: true }),
         preview: accepts(publication),
         applied: accepts({ ...publication, apply: true }),
@@ -529,12 +610,14 @@ mkdir -p "$BUNDLE/github"
       },
       lanes: {
         replay: { group: evaluated(reviewed.concurrency?.group, dispatched(replay)), timeout: evaluated(publish["timeout-minutes"], dispatched(replay)) },
+        catalogReplay: { group: evaluated(reviewed.concurrency?.group, dispatched(catalogReplay)), timeout: evaluated(publish["timeout-minutes"], dispatched(catalogReplay)) },
         audit: { group: evaluated(reviewed.concurrency?.group, dispatched(audit)), timeout: evaluated(publish["timeout-minutes"], dispatched(audit)) },
         publication: { group: evaluated(reviewed.concurrency?.group, dispatched(publication)), timeout: evaluated(publish["timeout-minutes"], dispatched(publication)) },
         freshCollection: evaluated(jobOf(deploy, "prepare").concurrency?.group, contextOf({ ref: "main", event: "push" })),
       },
       steps: { audit: steps(audit), replay: steps(replay), publication: steps(publication) },
-      receipts: { audit: receipt(audit), replay: receipt(replay) },
+      receipts: { audit: receipt(audit), replay: receipt(replay), catalogReplay: receipt(catalogReplay) },
+      catalogInput: evaluated(catalog.env?.HISTORICAL_ASSESSMENT_REQUIRE_NO_ACTIVE, dispatched(catalogReplay)),
       commands: {
         registry: recorded(stepOf(publish, "Snapshot the current project registry for verification"), {}),
         audit: recorded(catalog, { OPERATION: "audit-assessments" }),
@@ -547,7 +630,7 @@ mkdir -p "$BUNDLE/github"
 }
 import { collectionWorkflows, reviewedWorkflow } from workflowShape
 import { type ActionRun, type Outcome, type Shape, type World, type WorldOptions, actionJobs, actionRun, actionsRepository, actionsWorld, checkpoint } from actionsSimulation
-import { type StagedProducer, type StagedRecord, advanceBranch, emptyRegistry, hangNext, refuseNext, stagedHistory, stagedProducer } from stagedGitHub
+import { type StagedProducer, type StagedRecord, advanceBranch, emptyRegistry, hangNext, recordFetch, refuseNext, stagedHistory, stagedProducer } from stagedGitHub
 import * as NodeServices from "@effect/platform-node/NodeServices"
 import { sha256Hex, webCrypto } from "@repo/platform/crypto"
 import { gitBytes, systemGit } from "@repo/platform/git"
@@ -566,6 +649,9 @@ import { type Service, reviewedSubmissionFee } from "../gen/operations__release.
 import { ReleaseStopped, release as publishRelease } from "../src/release/run/publish.vibe"
 import { runFacts } from "../src/release/run/facts.vibe"
 import { ReleaseRefused } from "../src/release/run/run.vibe"
+import { aggregateLeaderboard, aggregateModels } from "../src/release/record/agg.ts"
+import { describeRecordBuild, isRecord, keepPublished, previousRecords, recordFile, runRecordBuild } from "../src/release/record/build.vibe"
+import { amount, feeOn, payment, receiptsFrom } from "../src/release/record/receipts.ts"
 
 const repository = "SlopDotCash/slopdotcash"
 const workflowRef = `${repository}/.github/workflows/deploy.yml@refs/heads/main`
@@ -660,7 +746,42 @@ effect function written(path: string, text: string) {
 }
 
 layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer.provide(systemGit, NodeServices.layer)), { excludeTestServices: true, timeout: "180 seconds" })((it) => {
-  it.effect('Admit only a trusted run and publish under the environment lock only while the tested source is current (spec/operations/release.md, "Story: Admit only a trusted run of the exact environment branch"; spec/operations/release.md, "A release starts from a push or manual dispatch of the environment\'s branch in the canonical repository"; spec/operations/release.md, "Normal releases need verified registry and GitHub collections for this environment"; spec/operations/release.md, "Every required check binds the same source and built artifact"; spec/operations/release.md, "Story: Publish under the shared environment lock only while the tested source may still be deployed"; spec/operations/release.md, "Production publishes only the current main head; staging publishes a checked ancestor and never rolls back"; spec/operations/publicationLock.md, "At most one run of an environment holds the lock, and health jobs never take it"; spec/operations/releaseCoverage.md, "Only a manual release on the target branch can request either option"; spec/operations/releaseCoverage.md, "Source-bound receipts satisfy only the lanes they actually ran"; spec/operations/releaseCoverage.md, "Pull requests select affected work and nightly verification always runs in full"; spec/operations/stagingOrder.md, "Story: Allow staging publication only from one complete, fresh history read"; spec/operations/stagingOrder.md, "A quota refusal is retried once, from scratch, only when the wait ends inside the shared deadline"; spec/operations/rpcRotationRun.md, "A rotation run writes only its own candidate version, and a normal run never writes one"; spec/frontend/registry.md, "A failed live registry read installs the last published registry labelled stale with its sync time, and both failing shows the error")', () => scoped(effect {
+  it.effect('Retain a published leaderboard with its original generation time (spec/operations/release.md, "Normal releases need verified registry and GitHub collections for this environment")', () => scoped(effect {
+    const fs = try FileSystem.FileSystem
+    const files = try Path.Path
+    const bundle = try fs.makeTempDirectoryScoped({ prefix: "slop-retained-leaderboard-" })
+    const generatedAt = "2026-11-22T11:29:32.128Z"
+    const leaderboard = files.join(bundle, "github/leaderboard.json")
+    try written(files.join(bundle, registrySnapshotPath), JSON.stringify({ schemaVersion: 1, syncedAt: "2026-11-23T01:00:00.000Z" }))
+    const collected: Array<{ readonly kind: string; readonly recordedAt: string }> = []
+    for (const schemaVersion of ["6", 6]) {
+      try written(leaderboard, JSON.stringify({ schemaVersion, generatedAt }))
+      try release(["collect", "production", bundle, "--retained"])
+      const receipt = try readCollection(bundle)
+      collected.push({ kind: receipt.kind, recordedAt: receipt.recordedAt })
+    }
+    const refused: Array<string | void> = []
+    for (const header of [
+      { schemaVersion: "7", generatedAt },
+      { schemaVersion: true, generatedAt },
+      { generatedAt },
+      { schemaVersion: "6" },
+      { schemaVersion: "6", generatedAt: "not a timestamp" },
+      { schemaVersion: "6", generatedAt: "9999-01-01T00:00:00.000Z" },
+    ]) {
+      try written(leaderboard, JSON.stringify(header))
+      const result = release(["collect", "production", bundle, "--retained"]) catch (error) => described(error)
+      refused.push(result)
+    }
+    try Effect.try(() => assert.deepStrictEqual({
+      collected, refused,
+    }, {
+      collected: [{ kind: "retained", recordedAt: generatedAt }, { kind: "retained", recordedAt: generatedAt }],
+      refused: Array(6).fill("BundleRefused"),
+    }))
+  }))
+
+  it.effect(`Admit only a trusted run and publish under the environment lock only while the tested source is current (spec/operations/release.md, "Story: Admit only a trusted run of the exact environment branch"; spec/operations/release.md, "A release starts from a push or manual dispatch of the environment's branch in the canonical repository"; spec/operations/release.md, "Normal releases need verified registry and GitHub collections for this environment"; spec/operations/release.md, "Every required check binds the same source and built artifact"; spec/operations/release.md, "Story: Publish under the shared environment lock only while the tested source may still be deployed"; spec/operations/release.md, "Production publishes only the current main head; staging publishes a checked ancestor and never rolls back"; spec/operations/publicationLock.md, "At most one run of an environment holds the lock, and health jobs never take it"; spec/operations/releaseCoverage.md, "Only a manual release on the target branch can request either option"; spec/operations/releaseCoverage.md, "Source-bound receipts satisfy only the lanes they actually ran"; spec/operations/releaseCoverage.md, "Pull requests select affected work and nightly verification always runs in full"; spec/operations/stagingOrder.md, "Story: Allow staging publication only from one complete, fresh history read"; spec/operations/stagingOrder.md, "A quota refusal is retried once, from scratch, only when the wait ends inside the shared deadline"; spec/operations/rpcRotationRun.md, "A rotation run writes only its own candidate version, and a normal run never writes one"; spec/frontend/registry.md, "A failed live registry read installs the last published registry labelled stale with its sync time, and both failing shows the error")`, () => scoped(effect {
     const fs = try FileSystem.FileSystem
     const files = try Path.Path
     const { fake, token } = try seeded()
@@ -817,7 +938,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
     })
     const stagingManifested = try attempt(["manifest", "staging", stagingBundle])
     const stagingReceipts = try receipts("staging-receipts", [...fullGates, "BrowserSmoke"], try sha256Hex(try fs.readFile(files.join(stagingBundle, "release-manifest.json"))))
-    try git(origin, ["branch", "development", tested])
+    try git(origin, ["branch", "develop", tested])
     const divergent = try git(origin, ["commit-tree", `${initial}^{tree}`, "-p", initial, "-m", "divergent"])
     const newer = try git(root, ["commit-tree", `${tested}^{tree}`, "-p", tested, "-m", "newer attempt"])
     const controller = ".github/workflows/vetting-controller.yml"
@@ -830,8 +951,8 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
       const from = fake.requests.length
       const deadline: Readonly<Record<string, string>> = headroomSeconds === "unset" ? {} : { STAGING_ORDER_RETRY_UNTIL: String(nowSeconds + headroomSeconds) }
       const outcome = try publishing("Staging", stagingReceipts, {
-        GITHUB_REF: "refs/heads/development",
-        GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy.yml@refs/heads/development`,
+        GITHUB_REF: "refs/heads/develop",
+        GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy.yml@refs/heads/develop`,
         GITHUB_JOB: "staging",
         SLOP_GITHUB_ENVIRONMENT: "slop-staging",
         ...deadline,
@@ -845,23 +966,38 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
 
     const stagedInOrder = try staged(inOrder)
     const stagedSkipped = try staged([{ sha: tested }, { sha: newer, workflow: controller }])
+    const stagedLegacyPreCutover = try staged([
+      { sha: tested },
+      { sha: divergent, ref: "development", createdAt: "2026-11-24T12:00:00Z" },
+      { sha: divergent, ref: "staging", createdAt: "2026-11-27T11:37:00Z" },
+      { sha: newer, ref: "staging", createdAt: "2026-11-27T11:38:00Z" },
+    ])
+    const stagedLegacyPostCutover = try staged([{ sha: tested }, { sha: divergent, ref: "development", createdAt: "2026-11-28T00:00:00Z" }])
+    const stagedStagingPostCutover = try staged([{ sha: tested }, { sha: divergent, ref: "staging", createdAt: "2026-11-28T00:00:00Z" }])
+    const stagedLegacyTested = try staged([{ sha: tested, ref: "development", createdAt: "2026-11-24T12:00:00Z" }])
+    const stagedLegacyProdFlag = try staged([{ sha: tested }, { sha: divergent, ref: "development", createdAt: "2026-11-24T12:00:00Z", productionEnvironment: true }])
+    const stagedUnknownRef = try staged([{ sha: tested }, { sha: divergent, ref: "main", createdAt: "2026-11-24T12:00:00Z" }])
     const stagedNewer = try staged([{ sha: tested }, { sha: newer, workflow: ".github/workflows/deploy.yml" }])
-    const quotaReset = try staged(inOrder, (now) => refuseNext(fake, repository, historyPage, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now + 1) }))
+    const freshPrimaryQuotaHeaders = () => ({
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-reset": String(Math.floor(Date.now() / 1_000) + 1),
+    })
+    const quotaReset = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 403, freshPrimaryQuotaHeaders))
     const quotaAtStatuses = try staged([{ sha: tested }, { sha: newer, workflow: controller }], () => refuseNext(fake, repository, "/statuses", 429, { "retry-after": "0" }, { history: provenanceChanged }))
     const quotaAtRun = try staged([{ sha: tested }, { sha: newer, workflow: controller }], () => refuseNext(fake, repository, "/actions/runs/", 429, { "retry-after": "0" }, { history: provenanceChanged }))
     const unauthorized = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 401, { "retry-after": "0" }))
     const forbidden = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 403, {}))
     const invalidReset = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "invalid" }))
     const pastReset = try staged(inOrder, (now) => refuseNext(fake, repository, historyPage, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now - 10) }))
-    const beyondBudget = try staged(inOrder, (now) => refuseNext(fake, repository, historyPage, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now + 1), "retry-after": "180" }), 300)
-    const beyondJob = try staged(inOrder, (now) => refuseNext(fake, repository, historyPage, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now + 1), "retry-after": "60" }), 30)
+    const beyondBudget = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 403, () => ({ ...freshPrimaryQuotaHeaders(), "retry-after": "180" })), 300)
+    const beyondJob = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 403, () => ({ ...freshPrimaryQuotaHeaders(), "retry-after": "60" })), 30)
     const quotaTwice = try staged(inOrder, () => {
       refuseNext(fake, repository, historyPage, 429, { "retry-after": "0" })
       refuseNext(fake, repository, historyPage, 429, { "retry-after": "0" })
     })
-    const forcePushed = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 429, { "retry-after": "0" }, { branch: { origin, name: "development", sha: divergent } }))
-    try git(origin, ["branch", "-f", "development", tested])
-    const withoutJobDeadline = try staged(inOrder, (now) => refuseNext(fake, repository, historyPage, 403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now + 1) }), "unset")
+    const forcePushed = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 429, { "retry-after": "0" }, { branch: { origin, name: "develop", sha: divergent } }))
+    try git(origin, ["branch", "-f", "develop", tested])
+    const withoutJobDeadline = try staged(inOrder, () => refuseNext(fake, repository, historyPage, 403, freshPrimaryQuotaHeaders), "unset")
     const retryAtDeadline = try staged(inOrder, () => {
       refuseNext(fake, repository, historyPage, 429, { "retry-after": "0" })
       hangNext(fake, historyPage)
@@ -882,17 +1018,17 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
     })
     const retainedManifested = try attempt(["manifest", "staging", retainedBundle])
     const retainedReceipts = try receipts("retained-receipts", [...fullGates, "BrowserSmoke"], try sha256Hex(try fs.readFile(files.join(retainedBundle, "release-manifest.json"))))
-    const developmentRun: Readonly<Record<string, string>> = {
-      GITHUB_REF: "refs/heads/development",
-      GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy.yml@refs/heads/development`,
+    const stagingRun: Readonly<Record<string, string>> = {
+      GITHUB_REF: "refs/heads/develop",
+      GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/deploy.yml@refs/heads/develop`,
       GITHUB_JOB: "staging",
       SLOP_GITHUB_ENVIRONMENT: "slop-staging",
       STAGING_ORDER_RETRY_UNTIL: String(Math.floor((try Clock.currentTimeMillis) / 1_000) + 120),
     }
     try Effect.try(() => stagedHistory(fake, repository, inOrder))
-    const retainedPush = try publishing("Staging", retainedReceipts, developmentRun, initial, retainedBundle)
+    const retainedPush = try publishing("Staging", retainedReceipts, stagingRun, initial, retainedBundle)
     try written(event, JSON.stringify({ repository: { full_name: repository }, inputs: { use_published_data: true } }))
-    const dispatched = { ...developmentRun, GITHUB_EVENT_NAME: "workflow_dispatch" }
+    const dispatched = { ...stagingRun, GITHUB_EVENT_NAME: "workflow_dispatch" }
     const retainedCoverage = try attempt(["coverage", "staging"], dispatched)
     try Effect.try(() => stagedHistory(fake, repository, inOrder))
     const retainedManual = try publishing("Staging", retainedReceipts, dispatched, initial, retainedBundle)
@@ -957,6 +1093,12 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
       stagingManifested,
       stagedInOrder: stagedInOrder.step,
       stagedSkipped: stagedSkipped.step,
+      stagedLegacyPreCutover: stagedLegacyPreCutover.step,
+      stagedLegacyPostCutover: stagedLegacyPostCutover.step,
+      stagedStagingPostCutover: stagedStagingPostCutover.step,
+      stagedLegacyTested: stagedLegacyTested.step,
+      stagedLegacyProdFlag: stagedLegacyProdFlag.step,
+      stagedUnknownRef: stagedUnknownRef.step,
       stagedNewer: stagedNewer.step,
       quotaReset: quotaReset.step,
       quotaResetWaited: quotaReset.waitedMillis >= 1_000,
@@ -994,7 +1136,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
       const pullEvent = files.join(directory, `pull-${after}.json`)
       const outputs = files.join(directory, `outputs-${after}`)
       const side = (ref: string, sha: string) => ({ ref, sha, repo: { full_name: repository } })
-      try written(pullEvent, JSON.stringify({ repository: { full_name: repository }, pull_request: { head: side("feature", after), base: side("development", before) } }))
+      try written(pullEvent, JSON.stringify({ repository: { full_name: repository }, pull_request: { head: side("feature", after), base: side("develop", before) } }))
       const selected = try attempt(["scope", origin], { GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: pullEvent, GITHUB_REF: "refs/pull/9/merge", GITHUB_SHA: after, GITHUB_OUTPUT: outputs })
       const lines = selected === "ok" ? (try fs.readFileString(outputs)).split("\n") : [selected]
       return lines.find((line) => line.startsWith("pages=")) ?? lines.join("; ")
@@ -1058,6 +1200,12 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
         stagingManifested: "ok",
         stagedInOrder: { outcome: "ReleaseStopped:PartiallyPublished", reads: ["history"], calls: ["prepare"], rereadSamePage: false },
         stagedSkipped: { outcome: "ReleaseStopped:PartiallyPublished", reads: ["history", "statuses", "run"], calls: ["prepare"], rereadSamePage: false },
+        stagedLegacyPreCutover: { outcome: "ReleaseStopped:PartiallyPublished", reads: ["history"], calls: ["prepare"], rereadSamePage: false },
+        stagedLegacyPostCutover: { outcome: "StagingHistoryRefused: Unknown staging deployment provenance; require human review", reads: ["history"], calls: [], rereadSamePage: false },
+        stagedStagingPostCutover: { outcome: "StagingHistoryRefused: Unknown staging deployment provenance; require human review", reads: ["history"], calls: [], rereadSamePage: false },
+        stagedLegacyTested: { outcome: "StagingHistoryRefused: Unknown staging deployment provenance; require human review", reads: ["history"], calls: [], rereadSamePage: false },
+        stagedLegacyProdFlag: { outcome: "StagingHistoryRefused: Unknown staging deployment provenance; require human review", reads: ["history"], calls: [], rereadSamePage: false },
+        stagedUnknownRef: { outcome: "StagingHistoryRefused: Unknown staging deployment provenance; require human review", reads: ["history"], calls: [], rereadSamePage: false },
         stagedNewer: { outcome: "ReleaseStopped:Superseded", reads: ["history", "statuses", "run"], calls: [], rereadSamePage: false },
         quotaReset: { outcome: "ReleaseStopped:PartiallyPublished", reads: ["history", "history"], calls: ["prepare"], rereadSamePage: true },
         quotaResetWaited: true,
@@ -1104,7 +1252,7 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
       retained: try followed(actionRun(1), { collect: "skipped" }, []),
       unknownStep: try followed(actionRun(1), { collect: null }, []),
       pullRequest: try followed(actionRun(1, { event: "pull_request" }), {}),
-      otherBranch: try followed(actionRun(1, { head_branch: "development" }), {}),
+      otherBranch: try followed(actionRun(1, { head_branch: "develop" }), {}),
       fork: try followed(actionRun(1, { head_repository: { full_name: "someone/slopdotcash" } }), {}),
       otherWorkflow: try followed(actionRun(1, { path: ".github/workflows/formal.yml" }), {}),
       running: try followed(actionRun(1, { status: "in_progress" }), {}),
@@ -1190,44 +1338,71 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
           freshHosted: { runsOn: "ubuntu-24.04", group: "slop-quality-refs/heads/main-collect", timeout: "360", deadline: "19200", reserves: true, restoresMemo: true },
           retained: { runsOn: "ubuntu-24.04", group: "slop-quality-refs/heads/main-retained", timeout: "360", deadline: "19200", reserves: false, restoresMemo: false },
           parallel: { runsOn: "ubuntu-24.04", group: "slop-quality-refs/heads/main-collect-parallel", timeout: "360", deadline: "19200", reserves: true, restoresMemo: true },
-          staging: { runsOn: "ubuntu-24.04", group: "slop-quality-refs/heads/development-push", timeout: "360", deadline: "19200", reserves: false, restoresMemo: false },
+          staging: { runsOn: "ubuntu-24.04", group: "slop-quality-refs/heads/develop-push", timeout: "360", deadline: "19200", reserves: false, restoresMemo: false },
         },
         deadlines: {
-          hostedRetryKeepsDeadline: { code: 0, lines: ["timeout 19300", "collect 119700000", "sleep 60", "timeout 18540", "collect 119700000"] },
-          slowSetupKeepsReservation: { code: 0, lines: ["timeout 18220", "collect 120820000", "sleep 60", "timeout 17460", "collect 120820000"] },
-          retryThatCannotFitFallsBack: { code: 0, lines: ["timeout 19300", "collect 119700000", "fallback https://slop.cash/data/leaderboard.json"] },
-          setupExhaustsBudget: { code: 1, lines: [] },
-          collectorRunnerWindow: { code: 0, lines: ["timeout 72100", "collect 172500000", "sleep 60", "timeout 72100", "collect 172500000"] },
-          stagingUnwrapped: { code: 0, lines: ["collect", "sleep 60", "collect"] },
+          hostedRetryKeepsDeadline: { code: 0, lines: ["timeout 19300", "collect 119700000", "sleep 60", "timeout 18540", "collect 119700000"], freshDigest: "fresh_digest=ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356" },
+          slowSetupKeepsReservation: { code: 0, lines: ["timeout 18220", "collect 120820000", "sleep 60", "timeout 17460", "collect 120820000"], freshDigest: "fresh_digest=ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356" },
+          retryThatCannotFitFallsBack: { code: 0, lines: ["timeout 19300", "collect 119700000", "fallback https://slop.cash/data/leaderboard.json"], freshDigest: "" },
+          setupExhaustsBudget: { code: 1, lines: [], freshDigest: "" },
+          collectorRunnerWindow: { code: 0, lines: ["timeout 72100", "collect 172500000", "sleep 60", "timeout 72100", "collect 172500000"], freshDigest: "fresh_digest=ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356" },
+          stagingUnwrapped: { code: 0, lines: ["collect", "sleep 60", "collect"], freshDigest: "fresh_digest=ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356" },
         },
         daily: {
           schedule: { start: true, followUp: false },
+          scheduleOnMain: { start: true, followUp: false },
           manualStart: { start: true, followUp: false },
           manualFollowUp: { start: false, followUp: true },
           completedRelease: { start: false, followUp: true },
           forkRelease: { start: false, followUp: false },
           pullRequestRelease: { start: false, followUp: false },
-          development: { start: false, followUp: false },
+          manualOnDevelop: { start: false, followUp: false },
+          staging: { start: false, followUp: false },
+          checkouts: { schedule: "refs/heads/main", manualStart: "a".repeat(40), followUp: "refs/heads/main", manualFollowUp: "a".repeat(40) },
           startCommand: ["apps/operations/dist/programs/main.js release daily start"],
           followUpCommands: [["apps/operations/dist/programs/main.js release daily follow-up 900"], ["apps/operations/dist/programs/main.js release daily follow-up 900"]],
+        },
+        scheduled: {
+          cron17OnDevelop: { production: true, intake: false, referral: false },
+          cron47OnDevelop: { production: false, intake: true, referral: true },
+          manualOnMain: { production: true, intake: false, referral: false },
+          manualOnDevelop: { production: false, intake: false, referral: false },
+          checkouts: {
+            productionSchedule: "refs/heads/main",
+            intakeSchedule: "refs/heads/main",
+            referralSchedule: "refs/heads/main",
+            productionManual: "a".repeat(40),
+          },
+        },
+        monthly: {
+          scheduleOnDevelop: { dispatch: true, propose: false },
+          manualMain: { dispatch: false, propose: true },
+          manualDevelop: { dispatch: false, propose: true },
+          manualStaging: { dispatch: false, propose: false },
+          manualDevelopment: { dispatch: false, propose: false },
         },
       },
     })
   })
 
-  it.effect('Run the assessment audit, the replay and the reviewed publication only as dispatched (spec/points/assessmentAudit.md, "Story: Audit the assessments of a historical scope before owner review"; spec/points/assessmentAudit.md, "A replay qualifies only an exact merged scope, and its private review is staged only on request after exact readback"; spec/points/reviewedHistory.md, "Story: Apply a reviewed historical packet only as the owner reviewed it"; spec/points/reviewedHistory.md, "A historical replay scores only the pinned project\'s one repository")', () => effect {
+  it.effect(`Run the assessment audit, the replay and the reviewed publication only as dispatched (spec/points/assessmentAudit.md, "Story: Audit the assessments of a historical scope before owner review"; spec/points/assessmentAudit.md, "A replay qualifies only an exact merged scope, and its private review is staged only on request after exact readback"; spec/points/reviewedHistory.md, "Story: Apply a reviewed historical packet only as the owner reviewed it"; spec/points/reviewedHistory.md, "A historical replay scores only the pinned project's one repository")`, () => effect {
     const checked = "Check which protected operation was requested"
     const audited = "Reject known production dependency vulnerabilities"
     const snapshot = "Snapshot the current project registry for verification"
     const gitBuild = ["Install canonical Git build dependencies", "Install canonical merge Git"]
+    const collectorToken = "Mint the read-only collector token for assessment source reads"
     const catalog = "Read and verify the complete historical assessment catalog"
     const receipt = "Preserve the assessment audit receipt"
-    const publication = `apps/points/dist/programs/main.js reviewed /runner/repository-registry.json --reviewed-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+    const publication = `apps/slopbot/dist/programs/main.js reviewed /runner/repository-registry.json --reviewed-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
     assert.deepStrictEqual(try Effect.try(() => reviewedWorkflow()), {
       tokenScopes: { workflow: { contents: "read" }, job: { contents: "read", actions: "read" } },
       validation: {
         audit: true,
         replay: true,
+        catalogReplay: true,
+        catalogApplying: false,
+        catalogAudit: false,
+        catalogPublication: false,
         stagedReplay: true,
         preview: true,
         applied: true,
@@ -1243,16 +1418,18 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
       },
       lanes: {
         replay: { group: "slop-quality-refs/heads/main-collect", timeout: "360" },
+        catalogReplay: { group: "slop-historical-catalog-replay", timeout: "90" },
         audit: { group: "slop-production", timeout: "90" },
         publication: { group: "slop-production", timeout: "90" },
         freshCollection: "slop-quality-refs/heads/main-collect",
       },
       steps: {
-        audit: [checked, audited, snapshot, catalog, receipt],
-        replay: [checked, audited, snapshot, ...gitBuild, "Mint the read-only collector token for replay", catalog, receipt],
+        audit: [checked, audited, snapshot, collectorToken, catalog, receipt],
+        replay: [checked, audited, snapshot, ...gitBuild, collectorToken, catalog, receipt],
         publication: [checked, audited, snapshot, ...gitBuild, "Rebuild and verify owner-reviewed historical Points"],
       },
-      receipts: { audit: "historical-assessment-audit-2", replay: "historical-assessment-replay-2" },
+      receipts: { audit: "historical-assessment-audit-2", replay: "historical-assessment-replay-2", catalogReplay: "historical-assessment-replay-2" },
+      catalogInput: "true",
       commands: {
         registry: [
           "apps/operations/dist/programs/main.js release registry production /runner/slop-release",
@@ -1265,4 +1442,152 @@ layer(Layer.mergeAll(NodeServices.layer, webCrypto, FetchHttpClient.layer, Layer
       },
     })
   })
+
+  it.effect('Rebuild /data/record.json on release without failing the release and preserving prior records and receipts (spec/operations/recordPublication.md, "Story: Rebuild /data/record.json on every release while preserving prior records and receipts"; spec/operations/recordPublication.md, "Every release rebuilds /data/record.json without failing the release and never drops a published receipt")', () => scoped(effect {
+    const fs = try FileSystem.FileSystem
+    const files = try Path.Path
+    const previous = {
+      builtAt: "2026-11-23T08:12:00.000Z",
+      sources: { projects: ["feed"], disclosures: [], cycles: [] },
+      money: { pools: [], settlements: [] },
+      months: [],
+      projects: [],
+      receipts: {
+        builtAt: "2026-11-23T08:12:00.000Z",
+        items: [
+          {
+            anchor: "feed-2026-10",
+            url: "https://old.example/#feed-2026-10",
+            projectId: "feed",
+            project: "Feed",
+            month: "2026-10",
+            network: "base-mainnet",
+            networkName: "Base",
+            asset: "USDC",
+            assetAddress: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            stable: true,
+            contributors: 1,
+            total: "100",
+            fee: "2.05",
+            feeExact: true,
+            recipients: [],
+            own: null,
+            privateRecords: false,
+            reserved: null,
+            firstSentAt: "2026-11-02T00:00:00.000Z",
+            lastSentAt: "2026-11-02T00:00:00.000Z",
+            publishedAt: "2026-11-02T01:00:00.000Z",
+            merges: null,
+          },
+        ],
+        confirmed: [],
+      },
+    }
+    const [firstPrev = "", secondPrev = ""] = previousRecords
+    const readJson = (path: string) => effect {
+      const text = try fs.readFileString(path)
+      return try Effect.try(() => JSON.parse(text) as unknown)
+    }
+    const runWithFetch = (fetchImpl: typeof fetch, options: Parameters<typeof runRecordBuild>[0]) => effect {
+      provide Layer.succeed(FetchHttpClient.Fetch, fetchImpl) {
+        return try runRecordBuild(options)
+      }
+    }
+    const skippedDir = try fs.makeTempDirectoryScoped({ prefix: "slop-record-skip-" })
+    const skippedNet = recordFetch(new Map())
+    const skipped = try runWithFetch(skippedNet.fetchImpl, { siteDir: skippedDir, enabled: false })
+    const skippedExists = try fs.exists(files.join(skippedDir, recordFile))
+
+    const prevDir = try fs.makeTempDirectoryScoped({ prefix: "slop-record-prev-" })
+    const prevNet = recordFetch(new Map([[firstPrev, () => ({ body: previous })]]))
+    const prevResult = try runWithFetch(prevNet.fetchImpl, { siteDir: prevDir, enabled: true })
+    const prevWritten = try readJson(files.join(prevDir, recordFile))
+
+    const retiredDir = try fs.makeTempDirectoryScoped({ prefix: "slop-record-retired-" })
+    const retiredNet = recordFetch(new Map<string, () => { readonly status?: number; readonly body: unknown }>([
+      [firstPrev, () => ({ status: 404, body: { error: "not found" } })],
+      [secondPrev, () => ({ body: previous })],
+    ]))
+    const retiredResult = try runWithFetch(retiredNet.fetchImpl, { siteDir: retiredDir, enabled: true })
+    const retiredWritten = try readJson(files.join(retiredDir, recordFile))
+
+    const noneDir = try fs.makeTempDirectoryScoped({ prefix: "slop-record-none-" })
+    const noneNet = recordFetch(new Map())
+    const noneResult = try runWithFetch(noneNet.fetchImpl, { siteDir: noneDir, enabled: true })
+    const noneExists = try fs.exists(files.join(noneDir, recordFile))
+
+    const deadlineDir = try fs.makeTempDirectoryScoped({ prefix: "slop-record-deadline-" })
+    const deadlineNet = recordFetch(new Map([[firstPrev, () => ({ body: previous })]]), "hang")
+    const deadlineResult = try runWithFetch(deadlineNet.fetchImpl, { siteDir: deadlineDir, enabled: true, deadlineMs: 50 })
+    const deadlineWritten = try readJson(files.join(deadlineDir, recordFile))
+
+    const keptReceipts = keepPublished(
+      [
+        previous.receipts.items[0],
+        { ...previous.receipts.items[0], anchor: "gone-2026-10", url: "https://old.example/#gone-2026-10" },
+      ],
+      [{ ...previous.receipts.items[0], total: "107.56", url: "x" }],
+      "https://slop.cash/receipts",
+    )
+    const txHash = `0x${"ab".repeat(32)}`
+    const parsedPayment = try Effect.try(() => payment({
+      id: "pay-1",
+      projectId: "feed",
+      network: "base-mainnet",
+      contributionMonth: "2026-10",
+      assetAddress: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      assetDecimals: 6,
+      netBase: "100000000",
+      transactionId: txHash,
+      indexedAt: "2026-11-02T00:00:00.000Z",
+    }))
+    const fee = try Effect.try(() => feeOn(100000000n))
+    const computedReceipts = parsedPayment === null ? [] : try Effect.try(() => receiptsFrom({
+      payments: [parsedPayment],
+      recipients: new Map([["pay-1", { actor: "55555", login: "alice" }]]),
+      projects: new Map([["feed", { id: "feed", name: "Feed", steward: { github: { type: "User", actorId: "99999" } } }]]),
+      totals: new Map([["feed|base-mainnet|0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", { paid: 100000000n, fees: fee, reserved: 0n }]]),
+      confirmed: new Set([`base-mainnet:${txHash}`]),
+      now: new Date("2026-11-02T01:00:00.000Z"),
+    }))
+    const lbSample = {
+      generatedAt: "2026-11-23T00:00:00.000Z",
+      ruleVersion: "v2",
+      window: { days: 35 },
+      repositories: [{ id: "o/r", displayName: "r", githubUrl: "https://github.com/o/r", projectId: "feed" }],
+      leaders: [{ actorId: "1" }],
+      ledger: [{ category: "merged-pull-request", source: { id: "pr-1" }, actor: { id: "1" } }],
+      attributions: [{ provider: "anthropic", model: "claude-sonnet-4-5", sourceId: "pr-1", artifactId: "pr-1", actor: { id: "1" }, run: { client: "claude-code" } }],
+    }
+    const models = try Effect.try(() => aggregateModels(lbSample))
+    const leaderboard = try Effect.try(() => aggregateLeaderboard(lbSample))
+    const amountFormatting = try Effect.try(() => [amount(245000000n, 6), amount(382440000n, 6), amount(500000n, 6)])
+
+    assert.deepStrictEqual({
+      skipped: [skipped.outcome, skippedNet.seen.length, skippedExists, describeRecordBuild(skipped)],
+      prev: [prevResult.outcome, prevWritten],
+      retired: [retiredResult.outcome, retiredWritten],
+      none: [noneResult.outcome, noneExists],
+      deadline: [deadlineResult.outcome, deadlineResult.outcome === "previous" && deadlineResult.reason.includes("deadline"), deadlineWritten],
+      kept: keptReceipts.map((item) => [item.anchor, item.total, item.url]),
+      isRecordChecks: [isRecord(previous), isRecord({ builtAt: "x" }), isRecord(null), isRecord([])],
+      receipts: computedReceipts.map((r) => [r.anchor, r.total, r.fee, r.feeExact, r.contributors, r.url]),
+      amountFormatting,
+      leaderboardCounts: [leaderboard.contributors, leaderboard.mergedPullRequests, models.totals.mergedPullRequestsWithModel, models.top[0]?.key],
+    }, {
+      skipped: ["skipped", 0, false, "record: skipped (SLOP_RECORD_BUILD is not 1)"],
+      prev: ["previous", previous],
+      retired: ["previous", previous],
+      none: ["none", false],
+      deadline: ["previous", true, previous],
+      kept: [
+        ["feed-2026-10", "107.56", "https://slop.cash/receipts#feed-2026-10"],
+        ["gone-2026-10", "100", "https://slop.cash/receipts#gone-2026-10"],
+      ],
+      isRecordChecks: [true, false, false, false],
+      receipts: [["feed-2026-10", "100", "2.04", true, 1, "https://slop.cash/receipts#feed-2026-10"]],
+      amountFormatting: ["245", "382.44", "0.50"],
+      leaderboardCounts: [1, 1, 1, "anthropic/claude-sonnet-4.5"],
+    })
+  }))
 })

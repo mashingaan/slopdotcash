@@ -233,9 +233,11 @@ pure def sometimesOrbioServesAfterADenial(r: Review): bool =
 ### A closure needs a second, agreeing review, and limited coverage stays advisory
 
 A triage answer with a finding starts a separate confirmation route, the
-same route as triage from Surplus Sonnet. The review is confirmed only when both verdicts name the same
-finding, each has confidence of at least 90, neither reports a limitation
-and both are grounded. A confirmation that disagrees, is unsure or is
+same route as triage from Surplus Sonnet. An answered triage or confirmation
+verdict comes from a recorded successful call of that kind, confirmation keeps
+that recorded triage call, and only a finished review is confirmed. The review
+is confirmed only when both verdicts name the same finding, each has confidence
+of at least 90, neither reports a limitation and both are grounded. A confirmation that disagrees, is unsure or is
 ungrounded leaves the review uncertain: it goes to the maintainer first and
 can never close. For a low-quality finding the closure composition also
 requires the same objective defect and trusted verification of it. A
@@ -271,9 +273,13 @@ pure def alwaysOutcomeFollowsAValidAnswer(r: Review): bool =
   (r.status == Answered or r.status == Limited or r.status == Complete) implies
     (r.calls.length() > 0 and r.calls.nthOr(r.calls.length() - 1, noCall).outcome == CallOk)
 pure def alwaysConfirmedMeansAgreement(r: Review): bool =
-  r.confirmed implies (agrees(r.triage, r.second) and r.kind == Confirm
+  (((r.status == Answered and r.kind == Triage) or r.kind == Confirm) implies
+    r.calls.some(c => c.kind == Triage and c.outcome == CallOk and c.verdict == r.triage))
+  and ((r.status == Answered and r.kind == Confirm) implies
+    r.calls.some(c => c.kind == Confirm and c.outcome == CallOk and c.verdict == r.second))
+  and (r.confirmed implies ((r.status == Complete or r.status == Limited) and agrees(r.triage, r.second) and r.kind == Confirm
     and r.calls.some(c => c.kind == Confirm and c.outcome == CallOk and c.verdict == r.second)
-    and r.calls.some(c => c.kind == Triage and c.outcome == CallOk and c.verdict == r.triage))
+    and r.calls.some(c => c.kind == Triage and c.outcome == CallOk and c.verdict == r.triage)))
 pure def alwaysUncertainNeverEnforces(r: Review): bool = r.uncertain implies not(mayEnforce(r)) and not(r.confirmed)
 ```
 
@@ -286,9 +292,10 @@ pure def alwaysFreeAndAttributed(r: Review): bool =
 pure def alwaysOnlySurplusBlocks(r: Review): bool =
   r.status == BudgetBlocked implies (r.retryAt > 0 and r.calls.some(c => c.outcome == CallBudgetDenied and c.provider != OrbioSonnet))
 pure def alwaysAdmittedReview(r: Review): bool =
-  (r.status == InFlight or r.status == Answered or r.status == Limited or r.status == Complete
+  r.attempts >= 0 and (r.bound implies r.scope != RS::Unregistered) and
+  ((r.status == InFlight or r.status == Answered or r.status == Limited or r.status == Complete
     or r.status == BudgetBlocked or r.status == RetryableFailure) implies (r.bound and r.attempts > 0
-      and r.scope != RS::Unregistered)
+      and r.scope != RS::Unregistered))
 pure def alwaysSkippedNeverCalls(r: Review): bool =
   r.status == Skipped implies (not(r.bound) and (r.calls.length() == 0 or r.attempts > 0))
 pure def alwaysCallsFollowAnAttempt(r: Review): bool = r.calls.length() > 0 implies r.attempts > 0
@@ -361,10 +368,116 @@ pure val sourceValues = Set({ requested: "r1", fetched: "r1", isolation: Approve
   { requested: "r1", fetched: "r2", isolation: ApprovedIsolation }, { requested: "r1", fetched: "r1", isolation: NoIsolation })
 pure val routeValues = Set(R::MayCloseReview, R::AdvisoryReview, R::SkipDraft)
 pure val resetAtValues = Set(0, 50)
-pure val secondsValues = Set(10, 60)
-pure val weight_recordCall = 6
-pure val weight_recheckRegistry = 6
-pure val weight_start = 3
+pure val secondsValues = Set(0, 10, 60)
+pure val weight_recordCall = 3
+pure val weight_recheckRegistry = 3
+pure val weight_start = 2
+pure val eval_refuse_canElapse = { seconds: 0 }
+pure val eval_witness_sometimesSkippedBeforeAdmissionWithoutCalls = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("skipForIntake", true, true, false))
+pure val eval_witness_sometimesSkipped = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("skipForFee", true))
+pure val eval_witness_sometimesMonthlyCapSkipped = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("refuseMonthlyCap", false, 2000))
+pure val eval_witness_sometimesBackup = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start")
+pure val eval_witness_sometimesRegistryStopped = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", { ...activeRegistry, flags: RS::Flagged }))
+pure val eval_witness_sometimesOrbioAfterADenial = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...failed, provider: SurplusSonnet, outcome: CallBudgetDenied }, 50))
+pure val eval_witness_sometimesOrbioServesAfterADenial = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...failed, provider: SurplusSonnet, outcome: CallBudgetDenied }, 50),
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", okOrbio, 0))
+pure val eval_witness_sometimesProviderFailure = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...failed, provider: SurplusSonnet }, 0),
+  "skipMissingCredential",
+  "skipMissingCredential")
+pure val eval_witness_sometimesRestartSkippedByMonthlyCap = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...failed, provider: SurplusSonnet }, 0),
+  "skipMissingCredential",
+  "skipMissingCredential",
+  "retry",
+  ("refuseMonthlyCap", false, 2000))
+pure val eval_witness_sometimesBudgetBlocked = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...failed, provider: SurplusSonnet, outcome: CallBudgetDenied }, 50),
+  "skipMissingCredential")
+pure val eval_witness_sometimesRetriedAfterBlock = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...failed, provider: SurplusSonnet, outcome: CallBudgetDenied }, 50),
+  "skipMissingCredential",
+  ("elapse", 60),
+  "retry",
+  ("admitMonthly", true, 2000),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5", verdict: noVerdict }, 0),
+  ("finish", 0))
+pure val eval_witness_sometimesComplete = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5", verdict: noVerdict }, 0),
+  ("finish", 0))
+pure val eval_witness_sometimesLimited = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5", verdict: noVerdict }, 0),
+  ("finish", 2))
+pure val eval_witness_sometimesEnforceable = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5" }, 0),
+  "startConfirm",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, kind: Confirm, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5" }, 0),
+  ("finish", 0))
+pure val eval_witness_sometimesUncertain = (
+  ("bindSource", R::MayCloseReview, { requested: "r1", fetched: "r1", isolation: ApprovedIsolation }),
+  ("admitMonthly", false, 0),
+  "start",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5" }, 0),
+  "startConfirm",
+  ("recheckRegistry", activeRegistry),
+  ("recordCall", { ...okOrbio, kind: Confirm, provider: SurplusSonnet, servedModel: "claude-sonnet-5.5", verdict: { ...sure, confidence: 60 } }, 0),
+  ("finish", 0))
 ```
 
 ## Story: Read the whole bounded input and keep one disclosed review comment

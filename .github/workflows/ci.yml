@@ -2,23 +2,66 @@ name: ci
 
 on:
   pull_request:
-    branches: [vibestack, development, main]
+    branches: [develop, staging, main]
   push:
-    branches: [vibestack, development, main]
+    branches: [develop, staging, main]
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && !(github.head_ref == 'vibestack' && github.event.pull_request.head.repo.full_name == github.repository) && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'pull_request' && format('sha-{0}', github.event.pull_request.head.sha || github.sha) || github.run_attempt == '1' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.head_ref == 'vibestack' && github.event.pull_request.head.repo.full_name == github.repository) }}
+  group: ci-${{ github.event_name == 'pull_request' && !(github.head_ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository) && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'pull_request' && format('sha-{0}', github.event.pull_request.head.sha || github.sha) || github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.head_ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository) }}
 
 env:
   TURBO_TELEMETRY_DISABLED: "1"
+  ALCHEMY_FAST_DISTILLED: "1"
 
 permissions:
   contents: read
 
 jobs:
-  verify:
+  test-deploy:
+    name: workerd deploy verify
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ github.event_name == 'push' && 'turbo-cache-publish' || 'turbo-cache-read' }}
+    env:
+      TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+      TURBO_CACHE: ${{ secrets.TURBO_TOKEN != '' && (github.event_name == 'push' && 'local:rw,remote:rw' || 'local:rw,remote:r') || 'local:rw' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          job: test-deploy
+          verification: "false"
+      - name: Run offline Alchemy workerd deploy tests
+        run: pnpm all //#test:deploy --concurrency=3 --summarize --log-order=stream
+
+  vibestack-precompute-simulations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          job: simulate-${{ matrix.shard }}
+      - id: precompute
+        run: node vibestack/spec.ts ci precompute-simulations --shard ${{ matrix.shard }} --shards 12
+      - if: always() && steps.precompute.outputs.checkpoint != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: vibestack-simulation-receipts-${{ matrix.shard }}
+          path: ${{ steps.precompute.outputs.checkpoint }}
+          retention-days: 1
+          if-no-files-found: ignore
+
+  verify:
+    needs: [vibestack-precompute-simulations]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
     environment: ${{ github.event_name == 'push' && 'turbo-cache-publish' || 'turbo-cache-read' }}
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
@@ -29,8 +72,33 @@ jobs:
         uses: ./.github/actions/setup
         with:
           solana: "true"
+      - name: Download precomputed simulation receipts
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: vibestack-simulation-receipts-*
+          path: ${{ runner.temp }}/simulation-receipts
+      - name: Seed precomputed simulation receipts
+        shell: bash
+        run: |
+          mkdir -p .spec-cache
+          seeded=0
+          if [[ -d "$RUNNER_TEMP/simulation-receipts" ]]; then
+            while IFS= read -r -d '' receipt; do
+              cp -f -- "$receipt" .spec-cache/
+              seeded=$((seeded + 1))
+            done < <(find "$RUNNER_TEMP/simulation-receipts" -maxdepth 2 -type f \( -name 'action-*.json.zst' -o -name 'simulate-*.json.zst' \) -print0)
+          fi
+          echo "Seeded $seeded precomputed simulation receipts into .spec-cache."
+      - id: verify-browser
+        name: Run browser tests in isolation
+        env:
+          VITEST_MAX_WORKERS: "2"
+        run: pnpm all test:browser --concurrency=1 --continue=dependencies-successful
       - id: verify-tasks
-        run: pnpm verify --continue=dependencies-successful --summarize --log-order=stream
+        env:
+          VITEST_MAX_WORKERS: "2"
+        run: pnpm verify --concurrency=3 --continue=dependencies-successful --summarize --log-order=stream
       - name: Report Turbo task timings
         if: ${{ !cancelled() }}
         run: |

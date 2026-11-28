@@ -138,9 +138,10 @@ pure def deploy(r: Rotation, check: BoundaryCheck): Rotation =
 pure def canConfirmActivation(r: Rotation, result: ActivationOutcome): bool = r.phase == Deploying
 pure def confirmActivation(r: Rotation, result: ActivationOutcome): Rotation =
   if (result == Confirmed) enter(Verified, r) else stop(Uncertain, r)
-pure def alwaysOnlyCandidateActivated(r: Rotation): bool = r.activation == 0
+pure def alwaysOnlyCandidateActivated(r: Rotation): bool = (r.activation == 0
   or (r.activation == r.candidate.version and r.activation != r.base.version and sameWorker(r, r.candidate)
-    and (r.phase == Deploying or r.phase == Verified or r.phase == Uncertain))
+    and (r.phase == Deploying or r.phase == Verified or r.phase == Uncertain)))
+  and (r.phase == Uploaded implies r.candidate.version > 0 and r.candidate.version != r.base.version)
 pure def alwaysActivationNeedsLease(r: Rotation): bool = r.activation != 0 implies r.leaseHeld or r.leaseReleased
 pure def alwaysLeaseHeldWhileWorking(r: Rotation): bool =
   (r.phase == Leased or r.phase == Uploaded or r.phase == Deploying or r.phase == Uncertain) implies r.leaseHeld
@@ -228,4 +229,40 @@ pure val uploadedValues = Set({ ...baseSample, version: 11, number: 5, source: 8
   { ...baseSample, version: 11, number: 5, source: 8, settings: 4, rpc: pairSample }, { ...baseSample, rpc: pairSample })
 pure val acquiredValues = Set(true, false)
 pure val resultValues = Set(Confirmed, Ambiguous)
+pure val eval_witness_sometimesPriorHistoryUsed = (
+  ("startRotation", { manualMain: true, releaseEnabled: true, checkout: 8, pinnedVersion: 10, pinnedSource: 7, active: baseSample,
+    onlyActiveAndLatest: true, sourceParity: true, reviewedDatabase: 9, pair: pairSample }),
+  ("supplyPriorWitness", { phase: Qualifying, checkout: 6, priorSource: 6, tookLease: false, candidate: 0, verified: false,
+    digestMatches: true, historyComplete: true, pair: pairSample }),
+  ("qualify", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("leaseOutcome", true),
+  ("upload", { ...baseSample, version: 11, number: 5, source: 8, rpc: pairSample }, { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("deploy", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("confirmActivation", Confirmed))
+pure val eval_witness_sometimesVerified = (
+  ("startRotation", { manualMain: true, releaseEnabled: true, checkout: 8, pinnedVersion: 10, pinnedSource: 7, active: baseSample,
+    onlyActiveAndLatest: true, sourceParity: true, reviewedDatabase: 9, pair: pairSample }),
+  ("qualify", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("leaseOutcome", true),
+  ("upload", { ...baseSample, version: 11, number: 5, source: 8, rpc: pairSample }, { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("deploy", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("confirmActivation", Confirmed),
+  "releaseLease")
+pure val eval_witness_sometimesVerifiedAfterCommandFailure = (
+  ("startRotation", { manualMain: true, releaseEnabled: true, checkout: 8, pinnedVersion: 10, pinnedSource: 7, active: baseSample,
+    onlyActiveAndLatest: true, sourceParity: true, reviewedDatabase: 9, pair: pairSample }),
+  ("qualify", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("leaseOutcome", true),
+  ("upload", { ...baseSample, version: 11, number: 5, source: 8, rpc: pairSample }, { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("deploy", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  "recordCommandFailure",
+  ("confirmActivation", Confirmed))
+pure val eval_witness_sometimesUncertain = (
+  ("startRotation", { manualMain: true, releaseEnabled: true, checkout: 8, pinnedVersion: 10, pinnedSource: 7, active: baseSample,
+    onlyActiveAndLatest: true, sourceParity: true, reviewedDatabase: 9, pair: pairSample }),
+  ("qualify", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("leaseOutcome", true),
+  ("upload", { ...baseSample, version: 11, number: 5, source: 8, rpc: pairSample }, { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("deploy", { passed: true, mainUnchanged: true, baseActive: true, leaseRenewed: true }),
+  ("confirmActivation", Ambiguous))
 ```
